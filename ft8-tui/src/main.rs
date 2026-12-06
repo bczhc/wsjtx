@@ -24,7 +24,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::app::{App, EditRecordForm, LogForm, Modal};
+use crate::app::{App, EditRecordForm, LogForm, Modal, TextInput};
 use crate::protocol::ClientCommand;
 
 #[derive(Parser, Debug)]
@@ -320,7 +320,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         // Add extra ADIF log dynamically & View/Edit all logs
         KeyCode::Char('A') => {
             app.modal = Some(Modal::AddAdif {
-                input: String::new(),
+                input: TextInput::new(""),
             });
         }
         KeyCode::Char('v') | KeyCode::Char('o') => {
@@ -405,6 +405,60 @@ fn select_tx(app: &mut App, slot: u8, now: bool) {
         format!("Selected Tx{slot}{}", if now { " (NOW)" } else { "" }),
         false,
     );
+}
+
+fn handle_text_input_key(input: &mut TextInput, key: &KeyEvent, uppercase: bool) -> bool {
+    match key.code {
+        KeyCode::Left => {
+            input.move_left();
+            true
+        }
+        KeyCode::Right => {
+            input.move_right();
+            true
+        }
+        KeyCode::Home => {
+            input.move_home();
+            true
+        }
+        KeyCode::End => {
+            input.move_end();
+            true
+        }
+        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.move_home();
+            true
+        }
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.move_end();
+            true
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.clear();
+            true
+        }
+        KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.delete_word();
+            true
+        }
+        KeyCode::Backspace => {
+            input.backspace();
+            true
+        }
+        KeyCode::Delete => {
+            input.delete();
+            true
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.insert(if uppercase {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            });
+            true
+        }
+        _ => false,
+    }
 }
 
 fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
@@ -505,10 +559,6 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                 form.field = (form.field + 5) % 6;
                 app.modal = Some(Modal::LogPrompt(form));
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                form.active_field_mut().clear();
-                app.modal = Some(Modal::LogPrompt(form));
-            }
             KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.send(ClientCommand::LogQso {
                     action: "reject".to_string(),
@@ -534,12 +584,12 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                 app.modal = None;
             }
             KeyCode::Enter => {
-                let call = form.call.trim().to_ascii_uppercase();
-                let grid = form.grid.trim().to_ascii_uppercase();
-                let sent = form.rpt_sent.trim().to_string();
-                let rcvd = form.rpt_rcvd.trim().to_string();
-                let pwr = form.tx_power.trim().to_string();
-                let comments = form.comments.trim().to_string();
+                let call = form.call.text.trim().to_ascii_uppercase();
+                let grid = form.grid.text.trim().to_ascii_uppercase();
+                let sent = form.rpt_sent.text.trim().to_string();
+                let rcvd = form.rpt_rcvd.text.trim().to_string();
+                let pwr = form.tx_power.text.trim().to_string();
+                let comments = form.comments.text.trim().to_string();
                 app.last_tx_power = pwr.clone();
                 app.send(ClientCommand::LogQso {
                     action: "accept".to_string(),
@@ -553,21 +603,11 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                 app.set_toast(format!("Logging QSO with {call}..."), false);
                 app.modal = None;
             }
-            KeyCode::Backspace => {
-                form.active_field_mut().pop();
+            _ => {
+                let upper = form.field == 0 || form.field == 1;
+                handle_text_input_key(form.active_field_mut(), &key, upper);
                 app.modal = Some(Modal::LogPrompt(form));
             }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let field_idx = form.field;
-                let target = form.active_field_mut();
-                if field_idx == 0 || field_idx == 1 {
-                    target.push(ch.to_ascii_uppercase());
-                } else {
-                    target.push(ch);
-                }
-                app.modal = Some(Modal::LogPrompt(form));
-            }
-            _ => {}
         },
         Modal::Logbook(mut state) => {
             // Sub-mode 1: editing a selected ADIF record
@@ -583,46 +623,24 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                         state.editing = Some(form);
                         app.modal = Some(Modal::Logbook(state));
                     }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        form.active_field_mut().clear();
-                        state.editing = Some(form);
-                        app.modal = Some(Modal::Logbook(state));
-                    }
                     KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        // Cancel edit back to list
                         app.modal = Some(Modal::Logbook(state));
                     }
                     KeyCode::Esc => {
                         app.modal = Some(Modal::Logbook(state));
                     }
-                    KeyCode::Backspace => {
-                        form.active_field_mut().pop();
-                        state.editing = Some(form);
-                        app.modal = Some(Modal::Logbook(state));
-                    }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        let fidx = form.field;
-                        let target = form.active_field_mut();
-                        if fidx == 0 || fidx == 1 || fidx == 3 {
-                            target.push(ch.to_ascii_uppercase());
-                        } else {
-                            target.push(ch);
-                        }
-                        state.editing = Some(form);
-                        app.modal = Some(Modal::Logbook(state));
-                    }
                     KeyCode::Enter => {
-                        let call = form.call.trim().to_ascii_uppercase();
-                        let grid = form.grid.trim().to_ascii_uppercase();
-                        let band = form.band.trim().to_ascii_lowercase();
-                        let mode = form.mode.trim().to_ascii_uppercase();
-                        let freq = form.freq.trim().to_string();
-                        let sent = form.rst_sent.trim().to_string();
-                        let rcvd = form.rst_rcvd.trim().to_string();
-                        let pwr = form.tx_pwr.trim().to_string();
-                        let date = form.date.trim().to_string();
-                        let time = form.time.trim().to_string();
-                        let comment = form.comment.trim().to_string();
+                        let call = form.call.text.trim().to_ascii_uppercase();
+                        let grid = form.grid.text.trim().to_ascii_uppercase();
+                        let band = form.band.text.trim().to_ascii_lowercase();
+                        let mode = form.mode.text.trim().to_ascii_uppercase();
+                        let freq = form.freq.text.trim().to_string();
+                        let sent = form.rst_sent.text.trim().to_string();
+                        let rcvd = form.rst_rcvd.text.trim().to_string();
+                        let pwr = form.tx_pwr.text.trim().to_string();
+                        let date = form.date.text.trim().to_string();
+                        let time = form.time.text.trim().to_string();
+                        let comment = form.comment.text.trim().to_string();
 
                         let save_res = if let Some(doc) = state.docs.get_mut(form.doc_idx) {
                             if let Some(rec) = doc.records.get_mut(form.rec_idx) {
@@ -662,6 +680,8 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                         app.modal = Some(Modal::Logbook(state));
                     }
                     _ => {
+                        let upper = matches!(form.field, 0 | 1 | 3);
+                        handle_text_input_key(form.active_field_mut(), &key, upper);
                         state.editing = Some(form);
                         app.modal = Some(Modal::Logbook(state));
                     }
@@ -800,37 +820,27 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             KeyCode::Enter => {
                 app.send(ClientCommand::SetTxText {
                     slot,
-                    text: input.clone(),
+                    text: input.text.clone(),
                 });
-                app.set_toast(format!("Updated Tx{slot}: {input}"), false);
+                app.set_toast(format!("Updated Tx{slot}: {}", input.text), false);
                 app.modal = None;
             }
-            KeyCode::Backspace => {
-                input.pop();
+            _ => {
+                handle_text_input_key(&mut input, &key, true);
                 app.modal = Some(Modal::EditTx { slot, input });
             }
-            KeyCode::Char(ch) => {
-                input.push(ch.to_ascii_uppercase());
-                app.modal = Some(Modal::EditTx { slot, input });
-            }
-            _ => {}
         },
         Modal::AddAdif { mut input } => match key.code {
             KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => app.modal = None,
             KeyCode::Esc => app.modal = None,
             KeyCode::Enter => {
-                app.add_extra_adif(&input);
+                app.add_extra_adif(&input.text);
                 app.modal = None;
             }
-            KeyCode::Backspace => {
-                input.pop();
+            _ => {
+                handle_text_input_key(&mut input, &key, false);
                 app.modal = Some(Modal::AddAdif { input });
             }
-            KeyCode::Char(ch) => {
-                input.push(ch);
-                app.modal = Some(Modal::AddAdif { input });
-            }
-            _ => {}
         },
         Modal::Help => match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Esc => {

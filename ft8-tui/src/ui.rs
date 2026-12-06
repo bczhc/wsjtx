@@ -7,7 +7,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{ActivityItem, ActivityKind, App, Modal, Pane};
+use crate::app::{ActivityItem, ActivityKind, App, Modal, Pane, TextInput};
 use crate::logbook::{azimuth_arrow, parse_frequency_input};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -1015,6 +1015,31 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(hint_line), rows[2]);
 }
 
+fn render_text_input_spans(input: &TextInput, active: bool) -> Vec<Span<'static>> {
+    if !active {
+        let shown = if input.text.is_empty() {
+            " (empty) ".to_string()
+        } else {
+            format!(" {} ", input.text)
+        };
+        return vec![Span::styled(shown, Style::default().fg(Color::White))];
+    }
+    let (before, cur, after) = input.split_at_cursor();
+    let base_style = Style::default()
+        .fg(Color::Yellow)
+        .bg(Color::Rgb(42, 54, 72))
+        .add_modifier(Modifier::BOLD);
+    let cursor_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    vec![
+        Span::styled(format!(" {before}"), base_style),
+        Span::styled(cur, cursor_style),
+        Span::styled(format!("{after} "), base_style),
+    ]
+}
+
 fn draw_modal(f: &mut Frame, app: &App, modal: &mut Modal) {
     match modal {
         Modal::BandPicker {
@@ -1117,7 +1142,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &mut Modal) {
             f.render_widget(Clear, area);
             let freq_mhz = form.freq as f64 / 1_000_000.0;
 
-            let render_field = |idx: usize, label: &str, value: &str| {
+            let render_field = |idx: usize, label: &str, value: &TextInput| {
                 let active = form.field == idx;
                 let marker = if active { "► " } else { "  " };
                 let label_style = if active {
@@ -1127,26 +1152,12 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &mut Modal) {
                 } else {
                     Style::default().fg(Color::Gray)
                 };
-                let val_style = if active {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .bg(Color::Rgb(42, 54, 72))
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                let shown = if active {
-                    format!(" {value}_ ")
-                } else if value.is_empty() {
-                    " (empty) ".to_string()
-                } else {
-                    format!(" {value} ")
-                };
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled(marker, label_style),
                     Span::styled(format!("{label:<10}"), label_style),
-                    Span::styled(shown, val_style),
-                ])
+                ];
+                spans.extend(render_text_input_spans(value, active));
+                Line::from(spans)
             };
 
             let lines = vec![
@@ -1179,22 +1190,16 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &mut Modal) {
             draw_logbook_modal(f, state);
         }
         Modal::EditTx { slot, input } => {
-            let area = centered_rect(56, 22, f.area());
+            let area = centered_rect(58, 22, f.area());
             f.render_widget(Clear, area);
+            let mut input_spans = vec![Span::raw("  > ")];
+            input_spans.extend(render_text_input_spans(input, true));
             let lines = vec![
                 Line::from(""),
-                Line::from(vec![
-                    Span::raw("  > "),
-                    Span::styled(
-                        format!("{input}_"),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
+                Line::from(input_spans),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  [Enter] Save    [Ctrl+Q / Esc] Cancel",
+                    "  [←/→/Home/End/Del/Ctrl+U/W]Edit   [Enter]Save   [Ctrl+Q/Esc]Cancel",
                     Style::default().fg(Color::DarkGray),
                 )),
             ];
@@ -1225,15 +1230,9 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &mut Modal) {
                 )));
             }
             lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::raw("  Path: "),
-                Span::styled(
-                    format!("{input}_"),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
+            let mut path_spans = vec![Span::raw("  Path: ")];
+            path_spans.extend(render_text_input_spans(input, true));
+            lines.push(Line::from(path_spans));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "  [Enter] Load extra ADIF file (supports ~/)    [Ctrl+Q / Esc] Cancel",
@@ -1483,7 +1482,7 @@ fn draw_logbook_modal(f: &mut Frame, state: &mut crate::app::LogbookViewState) {
         let edit_area = centered_rect(60, 74, area);
         f.render_widget(Clear, edit_area);
 
-        let render_field = |idx: usize, label: &str, value: &str| {
+        let render_field = |idx: usize, label: &str, value: &TextInput| {
             let active = form.field == idx;
             let marker = if active { "► " } else { "  " };
             let label_style = if active {
@@ -1493,26 +1492,12 @@ fn draw_logbook_modal(f: &mut Frame, state: &mut crate::app::LogbookViewState) {
             } else {
                 Style::default().fg(Color::Gray)
             };
-            let val_style = if active {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .bg(Color::Rgb(42, 54, 72))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            let shown = if active {
-                format!(" {value}_ ")
-            } else if value.is_empty() {
-                " (empty) ".to_string()
-            } else {
-                format!(" {value} ")
-            };
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(marker, label_style),
                 Span::styled(format!("{label:<10}"), label_style),
-                Span::styled(shown, val_style),
-            ])
+            ];
+            spans.extend(render_text_input_spans(value, active));
+            Line::from(spans)
         };
 
         let lines = vec![

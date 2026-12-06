@@ -91,16 +91,129 @@ impl ActivityItem {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TextInput {
+    pub text: String,
+    /// Character index (0..=chars().count())
+    pub cursor: usize,
+}
+
+impl TextInput {
+    pub fn new(s: impl Into<String>) -> Self {
+        let text = s.into();
+        let cursor = text.chars().count();
+        Self { text, cursor }
+    }
+
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.text.len())
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn insert(&mut self, ch: char) {
+        let idx = self.byte_index(self.cursor);
+        self.text.insert(idx, ch);
+        self.cursor += 1;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.cursor - 1;
+        let start = self.byte_index(prev);
+        let end = self.byte_index(self.cursor);
+        self.text.replace_range(start..end, "");
+        self.cursor = prev;
+    }
+
+    pub fn delete(&mut self) {
+        let len = self.len_chars();
+        if self.cursor >= len {
+            return;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(self.cursor + 1);
+        self.text.replace_range(start..end, "");
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        let len = self.len_chars();
+        if self.cursor < len {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.len_chars();
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub fn delete_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut p = self.cursor;
+        while p > 0 && chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        while p > 0 && !chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        let start = self.byte_index(p);
+        let end = self.byte_index(self.cursor);
+        self.text.replace_range(start..end, "");
+        self.cursor = p;
+    }
+
+    pub fn split_at_cursor(&self) -> (String, String, String) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let pos = self.cursor.min(chars.len());
+        let before: String = chars[..pos].iter().collect();
+        let cur = if pos < chars.len() {
+            chars[pos].to_string()
+        } else {
+            " ".to_string()
+        };
+        let after: String = if pos < chars.len() {
+            chars[pos + 1..].iter().collect()
+        } else {
+            String::new()
+        };
+        (before, cur, after)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LogForm {
-    pub call: String,
-    pub grid: String,
+    pub call: TextInput,
+    pub grid: TextInput,
     pub mode: String,
     pub freq: u64,
-    pub rpt_sent: String,
-    pub rpt_rcvd: String,
-    pub tx_power: String,
-    pub comments: String,
+    pub rpt_sent: TextInput,
+    pub rpt_rcvd: TextInput,
+    pub tx_power: TextInput,
+    pub comments: TextInput,
     /// 0=Call, 1=Grid, 2=Sent, 3=Rcvd, 4=Pwr, 5=Comments
     pub field: usize,
 }
@@ -108,19 +221,19 @@ pub struct LogForm {
 impl LogForm {
     pub fn from_prompt(p: LogPromptPayload) -> Self {
         Self {
-            call: p.call,
-            grid: p.grid,
+            call: TextInput::new(p.call),
+            grid: TextInput::new(p.grid),
             mode: p.mode,
             freq: p.freq,
-            rpt_sent: p.rpt_sent,
-            rpt_rcvd: p.rpt_rcvd,
-            tx_power: p.tx_power,
-            comments: String::new(),
-            field: 1, // focus Grid by default since that's most often edited/cleared
+            rpt_sent: TextInput::new(p.rpt_sent),
+            rpt_rcvd: TextInput::new(p.rpt_rcvd),
+            tx_power: TextInput::new(p.tx_power),
+            comments: TextInput::new(""),
+            field: 1,
         }
     }
 
-    pub fn active_field_mut(&mut self) -> &mut String {
+    pub fn active_field_mut(&mut self) -> &mut TextInput {
         match self.field {
             0 => &mut self.call,
             1 => &mut self.grid,
@@ -161,17 +274,17 @@ pub struct EditRecordForm {
     pub doc_idx: usize,
     pub rec_idx: usize,
     pub file_name: String,
-    pub call: String,
-    pub grid: String,
-    pub band: String,
-    pub mode: String,
-    pub freq: String,
-    pub rst_sent: String,
-    pub rst_rcvd: String,
-    pub tx_pwr: String,
-    pub date: String,
-    pub time: String,
-    pub comment: String,
+    pub call: TextInput,
+    pub grid: TextInput,
+    pub band: TextInput,
+    pub mode: TextInput,
+    pub freq: TextInput,
+    pub rst_sent: TextInput,
+    pub rst_rcvd: TextInput,
+    pub tx_pwr: TextInput,
+    pub date: TextInput,
+    pub time: TextInput,
+    pub comment: TextInput,
     /// 0=Call, 1=Grid, 2=Band, 3=Mode, 4=Freq, 5=Sent, 6=Rcvd, 7=Pwr, 8=Date, 9=Time, 10=Comment
     pub field: usize,
 }
@@ -182,22 +295,22 @@ impl EditRecordForm {
             doc_idx: e.doc_idx,
             rec_idx: e.rec_idx,
             file_name: e.file_name.clone(),
-            call: e.call.clone(),
-            grid: e.grid.clone(),
-            band: e.band.clone(),
-            mode: e.mode.clone(),
-            freq: e.freq.clone(),
-            rst_sent: e.rst_sent.clone(),
-            rst_rcvd: e.rst_rcvd.clone(),
-            tx_pwr: e.tx_pwr.clone(),
-            date: e.date.clone(),
-            time: e.time.clone(),
-            comment: e.comment.clone(),
-            field: 1, // default to Grid
+            call: TextInput::new(e.call.clone()),
+            grid: TextInput::new(e.grid.clone()),
+            band: TextInput::new(e.band.clone()),
+            mode: TextInput::new(e.mode.clone()),
+            freq: TextInput::new(e.freq.clone()),
+            rst_sent: TextInput::new(e.rst_sent.clone()),
+            rst_rcvd: TextInput::new(e.rst_rcvd.clone()),
+            tx_pwr: TextInput::new(e.tx_pwr.clone()),
+            date: TextInput::new(e.date.clone()),
+            time: TextInput::new(e.time.clone()),
+            comment: TextInput::new(e.comment.clone()),
+            field: 1,
         }
     }
 
-    pub fn active_field_mut(&mut self) -> &mut String {
+    pub fn active_field_mut(&mut self) -> &mut TextInput {
         match self.field {
             0 => &mut self.call,
             1 => &mut self.grid,
@@ -312,8 +425,8 @@ pub enum Modal {
     BandPicker { selected: usize, freq_input: String },
     LogPrompt(LogForm),
     Logbook(LogbookViewState),
-    EditTx { slot: u8, input: String },
-    AddAdif { input: String },
+    EditTx { slot: u8, input: TextInput },
+    AddAdif { input: TextInput },
     Help,
 }
 
@@ -1354,7 +1467,7 @@ impl App {
             .unwrap_or_default();
         self.modal = Some(Modal::EditTx {
             slot,
-            input: current,
+            input: TextInput::new(current),
         });
     }
 
