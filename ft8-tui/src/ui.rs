@@ -530,68 +530,88 @@ fn draw_new_cq(f: &mut Frame, app: &mut App, area: Rect) {
             let age = item.age_secs();
             let age_text = format!("{:>6}", format_age(age));
 
-            if is_sel {
-                let sel_style = Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::LightGreen)
-                    .add_modifier(Modifier::BOLD);
-                Row::new(vec![
-                    Cell::from(call_text),
-                    Cell::from(calling_text),
-                    Cell::from(grid_text),
-                    Cell::from(dxcc_text),
-                    Cell::from(db_text),
-                    Cell::from(dist_text),
-                    Cell::from(azim_text),
-                    Cell::from(age_text),
-                ])
-                .style(sel_style)
+            let row_bg = if is_sel {
+                Some(Color::Rgb(36, 54, 44))
             } else {
-                let grid_style = if item.grid.is_some() && item.is_new_grid {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Cyan)
-                };
-                let dxcc_style = if item.country.is_some() && item.is_new_dxcc {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Rgb(215, 135, 0))
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Rgb(255, 175, 0))
-                };
-                let age_style = if age <= 15 {
-                    Style::default()
-                        .fg(Color::LightGreen)
-                        .add_modifier(Modifier::BOLD)
-                } else if age <= 45 {
-                    Style::default().fg(Color::White)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
+                None
+            };
+            let with_bg = |mut st: Style| {
+                if let Some(bg) = row_bg {
+                    st = st.bg(bg);
+                }
+                st
+            };
 
-                Row::new(vec![
-                    Cell::from(call_text).style(
+            let grid_style = if item.grid.is_some() && item.is_new_grid {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                with_bg(Style::default().fg(Color::Cyan))
+            };
+            let dxcc_style = if item.country.is_some() && item.is_new_dxcc {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Rgb(215, 135, 0))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                with_bg(Style::default().fg(Color::Rgb(255, 175, 0)))
+            };
+            let age_style = with_bg(if age <= 15 {
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD)
+            } else if age <= 45 {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray })
+            });
+
+            let call_cell = if is_sel {
+                Cell::from(Line::from(vec![
+                    Span::styled(
+                        "►",
                         Style::default()
-                            .fg(Color::Yellow)
+                            .fg(Color::LightGreen)
+                            .bg(Color::Rgb(36, 54, 44))
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Cell::from(calling_text).style(Style::default().fg(Color::LightGreen)),
-                    Cell::from(grid_text).style(grid_style),
-                    Cell::from(dxcc_text).style(dxcc_style),
-                    Cell::from(db_text).style(
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
+                    Span::styled(
+                        item.tx_call.as_deref().unwrap_or("---").to_string(),
+                        with_bg(
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                        ),
                     ),
-                    Cell::from(dist_text).style(Style::default().fg(Color::Cyan)),
-                    Cell::from(azim_text).style(Style::default().fg(Color::Yellow)),
-                    Cell::from(age_text).style(age_style),
-                ])
+                ]))
+            } else {
+                Cell::from(call_text).style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+
+            let mut row = Row::new(vec![
+                call_cell,
+                Cell::from(calling_text).style(with_bg(Style::default().fg(Color::LightGreen))),
+                Cell::from(grid_text).style(grid_style),
+                Cell::from(dxcc_text).style(dxcc_style),
+                Cell::from(db_text).style(with_bg(
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Cell::from(dist_text).style(with_bg(Style::default().fg(Color::Cyan))),
+                Cell::from(azim_text).style(with_bg(Style::default().fg(Color::Yellow))),
+                Cell::from(age_text).style(age_style),
+            ]);
+            if let Some(bg) = row_bg {
+                row = row.style(Style::default().bg(bg));
             }
+            row
         })
         .collect();
 
@@ -703,51 +723,65 @@ fn render_activity_item(
     item: &ActivityItem,
     is_selected: bool,
     show_dt: bool,
-    is_new_cq_pane: bool,
+    _is_new_cq_pane: bool,
 ) -> ListItem<'static> {
-    let base_style = if is_selected {
-        Style::default()
-            .fg(Color::Black)
-            .bg(if is_new_cq_pane {
-                Color::LightGreen
-            } else {
-                Color::LightCyan
-            })
-            .add_modifier(Modifier::BOLD)
-    } else if item.is_tx() {
-        Style::default()
+    let sel_bg = Color::Rgb(42, 54, 72);
+
+    // Preserve semantic colors even when selected!
+    let text_style = if item.is_tx() {
+        let mut s = Style::default()
             .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else if item.is_for_me {
-        Style::default()
-            .fg(Color::White)
-            .bg(Color::Red)
-            .add_modifier(Modifier::BOLD)
-    } else if is_new_cq_pane {
-        if !item.b4_any {
-            Style::default()
-                .fg(Color::LightGreen)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Green)
+            .add_modifier(Modifier::BOLD);
+        if is_selected {
+            s = s.bg(sel_bg).add_modifier(Modifier::UNDERLINED);
         }
+        s
+    } else if item.is_for_me {
+        let mut s = Style::default()
+            .fg(Color::White)
+            .bg(if is_selected {
+                Color::Rgb(185, 32, 42)
+            } else {
+                Color::Red
+            })
+            .add_modifier(Modifier::BOLD);
+        if is_selected {
+            s = s.add_modifier(Modifier::UNDERLINED);
+        }
+        s
     } else if item.is_cq && !item.b4_band_mode {
-        Style::default()
+        let mut s = Style::default()
             .fg(Color::LightGreen)
-            .add_modifier(Modifier::BOLD)
-    } else if item.is_cq && item.b4_band_mode {
-        Style::default().fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+        if is_selected {
+            s = s.bg(sel_bg);
+        }
+        s
     } else if item.is_dx {
-        Style::default().fg(Color::Cyan)
+        let mut s = Style::default().fg(Color::Cyan);
+        if is_selected {
+            s = s.bg(sel_bg).add_modifier(Modifier::BOLD);
+        }
+        s
     } else if item.b4_band_mode {
-        Style::default().fg(Color::DarkGray)
+        let mut s = Style::default().fg(if is_selected {
+            Color::Gray
+        } else {
+            Color::DarkGray
+        });
+        if is_selected {
+            s = s.bg(sel_bg);
+        }
+        s
     } else {
-        Style::default().fg(Color::White)
+        let mut s = Style::default().fg(Color::White);
+        if is_selected {
+            s = s.bg(sel_bg).add_modifier(Modifier::BOLD);
+        }
+        s
     };
 
-    let prefix = if is_selected { "►" } else { " " };
-
-    let line_str = match &item.kind {
+    let body_str = match &item.kind {
         ActivityKind::Decode {
             snr,
             dt,
@@ -758,13 +792,7 @@ fn render_activity_item(
             if let Some(ref cty) = item.country {
                 extra.push_str(&format!("  [{cty}]"));
             }
-            if is_new_cq_pane {
-                if !item.b4_any {
-                    extra.push_str(" NEW");
-                } else {
-                    extra.push_str(" b4*");
-                }
-            } else if item.b4_band_mode {
+            if item.b4_band_mode {
                 extra.push_str(" B4");
             } else if item.b4_any {
                 extra.push_str(" b4*");
@@ -774,22 +802,45 @@ fn render_activity_item(
             }
             if show_dt {
                 format!(
-                    "{prefix}{} {:>3} {:>4.1} {:>4} {:<22}{}",
+                    "{} {:>3} {:>4.1} {:>4} {:<22}{}",
                     item.time, snr, dt, item.df, item.message, extra
                 )
             } else {
                 format!(
-                    "{prefix}{} {:>3} {:>4} {:<21}{}",
+                    "{} {:>3} {:>4} {:<21}{}",
                     item.time, snr, item.df, item.message, extra
                 )
             }
         }
         ActivityKind::Tx => {
-            format!("{prefix}{}  TX {:>4} {}", item.time, item.df, item.message)
+            format!("{}  TX {:>4} {}", item.time, item.df, item.message)
         }
     };
 
-    ListItem::new(Line::from(Span::styled(line_str, base_style)))
+    let prefix_span = if is_selected {
+        Span::styled(
+            "►",
+            Style::default()
+                .fg(Color::LightCyan)
+                .bg(if item.is_for_me {
+                    Color::Rgb(185, 32, 42)
+                } else {
+                    sel_bg
+                })
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(" ", text_style)
+    };
+
+    let mut list_item = ListItem::new(Line::from(vec![
+        prefix_span,
+        Span::styled(body_str, text_style),
+    ]));
+    if is_selected && !item.is_for_me {
+        list_item = list_item.style(Style::default().bg(sel_bg));
+    }
+    list_item
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
