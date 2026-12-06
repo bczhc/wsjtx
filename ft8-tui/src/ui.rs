@@ -733,15 +733,7 @@ fn draw_my_activity(f: &mut Frame, app: &mut App, area: Rect) {
     let indices = app.filtered_my_indices();
     let total = indices.len();
 
-    let title = format!(
-        " My Activity ({}){} ",
-        total,
-        if !app.my_follow && total > 0 {
-            " [PAUSED]"
-        } else {
-            ""
-        }
-    );
+    let title = format!(" My Activity ({total}) ");
 
     let block = Block::default()
         .borders(Borders::ALL)

@@ -672,13 +672,11 @@ impl App {
             self.my_activity.push(item);
             if self.my_activity.len() > MAX_MY_ACTIVITY {
                 self.my_activity.remove(0);
-                if !self.my_follow && self.my_cursor > 0 {
-                    self.my_cursor -= 1;
-                }
             }
-            if self.my_follow && !self.my_activity.is_empty() {
-                self.my_cursor = self.my_activity.len() - 1;
-            }
+            // Always auto-follow to newest line in My Activity on new arrival
+            let len = self.filtered_my_indices().len();
+            self.my_cursor = len.saturating_sub(1);
+            self.my_follow = true;
         }
     }
 
@@ -712,13 +710,11 @@ impl App {
         self.my_activity.push(item);
         if self.my_activity.len() > MAX_MY_ACTIVITY {
             self.my_activity.remove(0);
-            if !self.my_follow && self.my_cursor > 0 {
-                self.my_cursor -= 1;
-            }
         }
-        if self.my_follow && !self.my_activity.is_empty() {
-            self.my_cursor = self.my_activity.len() - 1;
-        }
+        // Always auto-follow to newest line in My Activity on new TX
+        let len = self.filtered_my_indices().len();
+        self.my_cursor = len.saturating_sub(1);
+        self.my_follow = true;
     }
 
     fn recompute_flags(&mut self) {
