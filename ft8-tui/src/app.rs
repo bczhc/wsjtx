@@ -17,7 +17,7 @@ use crate::protocol::{
 const MAX_BAND_ACTIVITY: usize = 2000;
 const MAX_MY_ACTIVITY: usize = 1000;
 const MAX_NEW_CQ: usize = 300;
-const NEW_CQ_EXPIRE_SECS: u64 = 180;
+const NEW_CQ_EXPIRE_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -367,7 +367,7 @@ impl App {
             }
             ServerEvent::QsoLogged(q) => {
                 self.logbook
-                    .mark_worked_full(&q.call, &q.band, &q.mode, Some(&q.grid));
+                    .record_live_qso(&q.call, &q.band, &q.mode, Some(&q.grid));
                 self.recompute_flags();
                 self.rebuild_new_cq();
                 if matches!(self.modal, Some(Modal::LogPrompt(_))) {

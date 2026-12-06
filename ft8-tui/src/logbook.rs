@@ -20,6 +20,8 @@ pub struct Logbook {
     worked_records: Vec<(String, String, String)>,
     pub loaded_adif_paths: Vec<PathBuf>,
     pub total_adif_records: usize,
+    pub ft8_qso_count: usize,
+    seen_qsos: HashSet<(String, String, String, String, String)>,
     pub exact_calls: HashMap<String, EntityInfo>,
     pub prefixes: HashMap<String, EntityInfo>,
     pub max_prefix_len: usize,
@@ -35,7 +37,6 @@ impl Logbook {
         if !self.loaded_adif_paths.contains(&canonical) {
             self.loaded_adif_paths.push(canonical);
         }
-        self.total_adif_records += added;
         Ok(added)
     }
 
@@ -55,6 +56,8 @@ impl Logbook {
         let mut cur_mode = String::new();
         let mut cur_submode = String::new();
         let mut cur_grid = String::new();
+        let mut cur_date = String::new();
+        let mut cur_time = String::new();
 
         while i < bytes.len() {
             if bytes[i] != b'<' {
@@ -64,8 +67,10 @@ impl Logbook {
             let Some(close_rel) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
                 break;
             };
-            let tag_str = &body[i + 1..i + 1 + close_rel];
-            i = i + 1 + close_rel + 1;
+            let tag_start = i + 1;
+            let tag_end = i + 1 + close_rel;
+            let tag_str = body.get(tag_start..tag_end).unwrap_or("");
+            i = tag_end + 1;
 
             let mut parts = tag_str.split(':');
             let field = parts.next().unwrap_or("").trim().to_ascii_lowercase();
@@ -82,8 +87,29 @@ impl Logbook {
                     }
                     let mode = normalize_mode(&cur_mode, &cur_submode);
                     let grid4 = normalize_grid4(&cur_grid);
+                    let time_hm = cur_time.trim().get(..4).unwrap_or(cur_time.trim()).to_string();
+                    let date_key = cur_date.trim().to_string();
+
+                    let is_unique = if !date_key.is_empty() || !time_hm.is_empty() {
+                        self.seen_qsos.insert((
+                            call.clone(),
+                            date_key,
+                            time_hm,
+                            band.clone(),
+                            mode.clone(),
+                        ))
+                    } else {
+                        true
+                    };
+
                     self.mark_worked_full(&call, &band, &mode, grid4.as_deref());
-                    added += 1;
+                    if is_unique {
+                        self.total_adif_records += 1;
+                        if mode == "ft8" {
+                            self.ft8_qso_count += 1;
+                        }
+                        added += 1;
+                    }
                 }
                 cur_call.clear();
                 cur_band.clear();
@@ -91,6 +117,8 @@ impl Logbook {
                 cur_mode.clear();
                 cur_submode.clear();
                 cur_grid.clear();
+                cur_date.clear();
+                cur_time.clear();
                 continue;
             }
 
@@ -98,8 +126,15 @@ impl Logbook {
                 .next()
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0);
-            let end = (i + len).min(bytes.len());
-            let val = &body[i..end];
+            let mut end = (i + len).min(bytes.len());
+            while end < bytes.len() && !body.is_char_boundary(end) {
+                end += 1;
+            }
+            let val = if body.is_char_boundary(i) && body.is_char_boundary(end) {
+                &body[i..end]
+            } else {
+                ""
+            };
             i = end;
 
             match field.as_str() {
@@ -109,10 +144,28 @@ impl Logbook {
                 "mode" => cur_mode = val.trim().to_string(),
                 "submode" => cur_submode = val.trim().to_string(),
                 "gridsquare" => cur_grid = val.trim().to_string(),
+                "qso_date" => cur_date = val.trim().to_string(),
+                "time_on" => cur_time = val.trim().to_string(),
                 _ => {}
             }
         }
         added
+    }
+
+    pub fn record_live_qso(&mut self, call: &str, band: &str, mode: &str, grid: Option<&str>) {
+        self.mark_worked_full(call, band, mode, grid);
+        let c = normalize_call(call);
+        let b = band.trim().to_ascii_lowercase();
+        let m = normalize_mode(mode, "");
+        let now = chrono::Utc::now();
+        let date_key = now.format("%Y%m%d").to_string();
+        let time_hm = now.format("%H%M").to_string();
+        if self.seen_qsos.insert((c, date_key, time_hm, b, m.clone())) {
+            self.total_adif_records += 1;
+            if m == "ft8" {
+                self.ft8_qso_count += 1;
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -601,6 +654,8 @@ WSJT-X ADIF Export<eoh>
 "#;
         let mut lb = Logbook::default();
         assert_eq!(lb.parse_adif_str(adif), 3);
+        assert_eq!(lb.ft8_qso_count, 1);
+        assert_eq!(lb.total_adif_records, 3);
         assert!(lb.is_worked_on_band_mode("ja1abc", "20m", "FT8"));
         assert!(lb.is_grid_worked_on_band_mode("PM95", "20m", "FT8"));
         assert!(!lb.is_grid_worked_on_band_mode("OM20", "20m", "FT8"));

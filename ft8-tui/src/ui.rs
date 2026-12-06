@@ -260,11 +260,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(Color::DarkGray))
         .title(Span::styled(
             format!(
-                " FT8-TUI  BW:{}..{}Hz  Logs:{} ({} QSOs) ",
+                " FT8-TUI  BW:{}..{}Hz  FT8 QSOs:{} (All:{} · {} logs) ",
                 app.status.decode_freq_low,
                 app.status.decode_freq_high,
-                app.logbook.loaded_adif_paths.len(),
+                app.logbook.ft8_qso_count,
                 app.logbook.total_adif_records,
+                app.logbook.loaded_adif_paths.len(),
             ),
             Style::default()
                 .fg(Color::Cyan)
@@ -1043,8 +1044,9 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             let mut lines = vec![
                 Line::from(Span::styled(
                     format!(
-                        "  Loaded ADIF logs ({} files, {} QSOs):",
+                        "  Loaded ADIF logs ({} files · FT8 QSOs: {} · All: {}):",
                         app.logbook.loaded_adif_paths.len(),
+                        app.logbook.ft8_qso_count,
                         app.logbook.total_adif_records
                     ),
                     Style::default().fg(Color::Cyan),
