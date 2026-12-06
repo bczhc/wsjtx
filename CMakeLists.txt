@@ -1909,7 +1909,7 @@ install (PROGRAMS
   )
 
 install (FILES
-  README
+  README.txt
   COPYING
   AUTHORS
   THANKS
