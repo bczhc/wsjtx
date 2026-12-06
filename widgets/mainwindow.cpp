@@ -86,6 +86,9 @@
 #include "models/StationList.hpp"
 #include "validators/LiveFrequencyValidator.hpp"
 #include "Network/MessageClient.hpp"
+#include "Network/ControlServer.hpp"
+#include <QJsonArray>
+#include <QJsonObject>
 #include "Network/FoxVerifier.hpp"
 #include "Network/wsprnet.h"
 #include "signalmeter.h"
@@ -551,6 +554,7 @@ MainWindow::MainWindow(QDir const& temp_directory, bool multiple,
         m_config.udp_server_name (), m_config.udp_server_port (),
         m_config.udp_interface_names (), m_config.udp_TTL (),
         this}},
+  m_controlServer {new ControlServer {QApplication::applicationName (), this}},
   m_psk_Reporter {&m_config, QString {"WSJT-X v" + version()}.simplified()},
   m_manual {&m_network_manager},
   m_block_udp_status_updates {false},
@@ -647,6 +651,7 @@ MainWindow::MainWindow(QDir const& temp_directory, bool multiple,
 
   // setup the log QSO dialog
   connect (m_logDlg.data (), &LogQSO::acceptQSO, this, &MainWindow::acceptQSO);
+  connect (m_logDlg.data (), &QDialog::finished, [this] (int) { statusUpdate (); });
   connect (this, &MainWindow::finished, m_logDlg.data (), &LogQSO::close);
 
   // hook up the log book
@@ -712,6 +717,19 @@ MainWindow::MainWindow(QDir const& temp_directory, bool multiple,
   connect (m_messageClient, &MessageClient::highlight_callsign, ui->decodedTextBrowser, &DisplayText::highlight_callsign);
   connect (m_messageClient, &MessageClient::switch_configuration, m_multi_settings, &MultiSettings::select_configuration);
   connect (m_messageClient, &MessageClient::configure, this, &MainWindow::remote_configure);
+
+  // Local Unix-socket JSON control server for external TUI / automation
+  connect (m_controlServer, &ControlServer::clientConnected, this, &MainWindow::sendControlSnapshot);
+  connect (m_controlServer, &ControlServer::commandReceived, this, &MainWindow::handleControlCommand);
+  connect (ui->txFirstCheckBox, &QCheckBox::toggled, [this] (bool) { statusUpdate (); });
+  connect (ui->cbHoldTxFreq, &QCheckBox::toggled, [this] (bool) { statusUpdate (); });
+  connect (ui->txrb1, &QRadioButton::toggled, [this] (bool c) { if (c) statusUpdate (); });
+  connect (ui->txrb2, &QRadioButton::toggled, [this] (bool c) { if (c) statusUpdate (); });
+  connect (ui->txrb3, &QRadioButton::toggled, [this] (bool c) { if (c) statusUpdate (); });
+  connect (ui->txrb4, &QRadioButton::toggled, [this] (bool c) { if (c) statusUpdate (); });
+  connect (ui->txrb5, &QRadioButton::toggled, [this] (bool c) { if (c) statusUpdate (); });
+  connect (ui->txrb6, &QRadioButton::toggled, [this] (bool c) { if (c) statusUpdate (); });
+  m_controlServer->start ();
 
   // Hook up WSPR band hopping
   connect (ui->band_hopping_schedule_push_button, &QPushButton::clicked
@@ -7633,6 +7651,14 @@ void MainWindow::on_EraseButton_clicked ()
 void MainWindow::band_activity_cleared ()
 {
   m_messageClient->decodes_cleared ();
+  if (m_controlServer)
+    {
+      m_controlServer->clearHistory ();
+      QJsonObject obj;
+      obj.insert (QStringLiteral ("type"), QStringLiteral ("clear"));
+      obj.insert (QStringLiteral ("window"), 0);
+      m_controlServer->broadcast (obj);
+    }
   QFile f(m_config.temp_dir ().absoluteFilePath ("decoded.txt"));
   if(f.exists()) f.remove();
 }
@@ -8090,6 +8116,9 @@ void MainWindow::guiUpdate()
         ui->decodedTextBrowser2->displayTransmittedText(m_currentMessage.trimmed(),m_mode,
                      ui->TxFreqSpinBox->value(),m_bFastMode,m_TRperiod,m_config.superFox());
         }
+      if (!m_tune && m_mode != "Echo") {
+        emitControlTx (m_currentMessage.trimmed (), ui->TxFreqSpinBox->value ());
+      }
     }
 
     auto t2 = QDateTime::currentDateTimeUtc ().toString ("hhmm");
@@ -8198,6 +8227,10 @@ void MainWindow::guiUpdate()
           {
             ui->decodedTextBrowser2->displayTransmittedText(current_message.trimmed(),
                   m_mode,ui->TxFreqSpinBox->value(),m_bFastMode,m_TRperiod,m_config.superFox());
+          }
+        if (!m_tune && SpecOp::FOX!=m_specOp)
+          {
+            emitControlTx (current_message.trimmed (), ui->TxFreqSpinBox->value ());
           }
       }
 
@@ -9797,6 +9830,7 @@ void MainWindow::genStdMsgs(QString rpt, bool unconditional)
   }
   m_rpt=rpt;
   if(SpecOp::HOUND == m_specOp and is_compound) ui->tx1->setText("DE " + my_callsign);
+  if (m_controlServer) m_controlServer->broadcast (buildControlStatus ());
 }
 
 void MainWindow::TxAgain()
@@ -10594,6 +10628,19 @@ void MainWindow::on_logQSOButton_clicked()                 //Log QSO button
   m_logDlg->initLogQSO (m_hisCall, grid, m_mode, m_rptSent, m_rptRcvd,
                         m_dateTimeQSOOn, dateTimeQSOOff, m_freqNominal +
                         ui->TxFreqSpinBox->value(), m_noSuffix, m_xSent, m_xRcvd);
+  if (m_controlServer)
+    {
+      QJsonObject obj;
+      obj.insert (QStringLiteral ("type"), QStringLiteral ("log_prompt"));
+      obj.insert (QStringLiteral ("call"), m_hisCall);
+      obj.insert (QStringLiteral ("grid"), grid);
+      obj.insert (QStringLiteral ("mode"), m_mode);
+      obj.insert (QStringLiteral ("freq"), static_cast<qint64> (m_freqNominal + ui->TxFreqSpinBox->value ()));
+      obj.insert (QStringLiteral ("rpt_sent"), m_rptSent);
+      obj.insert (QStringLiteral ("rpt_rcvd"), m_rptRcvd);
+      m_controlServer->broadcast (obj);
+      statusUpdate ();
+    }
   m_inQSOwith="";
   if (ui->respondComboBox->isVisible() && ui->respondComboBox->currentText() != "CQ: None") {
         Dpoints=0;                          // reset points
@@ -10639,6 +10686,20 @@ void MainWindow::acceptQSO (QDateTime const& QSO_date_off, QString const& call, 
                                , tx_power, comments, name, QSO_date_on, operator_call, my_call, my_grid
                                , exchange_sent, exchange_rcvd, propmode, satellite, satmode, freqRx);
   m_messageClient->logged_ADIF (ADIF);
+  if (m_controlServer)
+    {
+      QJsonObject obj;
+      obj.insert (QStringLiteral ("type"), QStringLiteral ("qso_logged"));
+      obj.insert (QStringLiteral ("call"), call);
+      obj.insert (QStringLiteral ("grid"), grid);
+      obj.insert (QStringLiteral ("band"), m_config.bands ()->find (dial_freq));
+      obj.insert (QStringLiteral ("mode"), mode);
+      obj.insert (QStringLiteral ("freq"), static_cast<qint64> (dial_freq));
+      obj.insert (QStringLiteral ("rpt_sent"), rpt_sent);
+      obj.insert (QStringLiteral ("rpt_rcvd"), rpt_received);
+      m_controlServer->broadcast (obj);
+      statusUpdate ();
+    }
 
   // Log to N1MM Logger
   if (m_config.broadcast_to_n1mm () && m_config.valid_n1mm_info ())
@@ -13419,13 +13480,31 @@ void MainWindow::postDecode (bool is_new, QString const& message)
   if (parts.size () >= 5)
     {
       auto has_seconds = parts[0].size () > 4;
+      auto const decoded_msg = decode.mid (has_seconds ? 24 : 22);
+      auto const low_conf = QChar {'?'} == decode.mid (has_seconds ? 24 + 36 : 22 + 36, 1);
       m_messageClient->decode (is_new
                                , QTime::fromString (parts[0], has_seconds ? "hhmmss" : "hhmm")
                                , parts[1].toInt ()
                                , parts[2].toFloat (), parts[3].toUInt (), parts[4]
-                               , decode.mid (has_seconds ? 24 : 22)
-                               , QChar {'?'} == decode.mid (has_seconds ? 24 + 36 : 22 + 36, 1)
+                               , decoded_msg
+                               , low_conf
                                , m_diskData);
+      if (is_new && m_controlServer)
+        {
+          QJsonObject obj;
+          obj.insert (QStringLiteral ("type"), QStringLiteral ("decode"));
+          obj.insert (QStringLiteral ("is_new"), true);
+          obj.insert (QStringLiteral ("time"), parts[0]);
+          obj.insert (QStringLiteral ("snr"), parts[1].toInt ());
+          obj.insert (QStringLiteral ("dt"), static_cast<double> (parts[2].toFloat ()));
+          obj.insert (QStringLiteral ("df"), static_cast<int> (parts[3].toUInt ()));
+          obj.insert (QStringLiteral ("mode"), parts[4]);
+          obj.insert (QStringLiteral ("message"), decoded_msg.trimmed ());
+          obj.insert (QStringLiteral ("raw"), decode);
+          obj.insert (QStringLiteral ("low_confidence"), low_conf);
+          obj.insert (QStringLiteral ("off_air"), m_diskData);
+          m_controlServer->recordAndBroadcast (obj);
+        }
     }
 }
 
@@ -14000,6 +14079,10 @@ void MainWindow::statusUpdate () const
                                   static_cast<quint8> (m_specOp),
                                   ftol, tr_period, m_multi_settings->configuration_name (),
                                   m_currentMessage);
+  if (m_controlServer)
+    {
+      m_controlServer->broadcast (buildControlStatus ());
+    }
 }
 
 void MainWindow::childEvent (QChildEvent * e)
@@ -15064,6 +15147,7 @@ void MainWindow::foxGenWaveform(int i,QString fm)
 
   ui->decodedTextBrowser2->displayTransmittedText(fm.trimmed(), txModeArg,
         nfreq,m_bFastMode,m_TRperiod,m_config.superFox());
+  emitControlTx (fm.trimmed (), nfreq);
   foxcom_.i3bit[i]=0;
   if(fm.indexOf("<")>0) foxcom_.i3bit[i]=1;
   strncpy(&foxcom_.cmsg[i][0],fm.toLatin1(),40);   //Copy this message into cmsg[i]
@@ -17443,4 +17527,430 @@ void MainWindow::alertQSYmessage ()
 #else
   QSound::play(app_sounds_directory () + "Message.wav");  // for Linux and macOS
 #endif
+}
+
+QJsonObject MainWindow::buildControlHello () const
+{
+  QJsonObject obj;
+  obj.insert (QStringLiteral ("type"), QStringLiteral ("hello"));
+  obj.insert (QStringLiteral ("protocol"), 1);
+  obj.insert (QStringLiteral ("version"), version ());
+  obj.insert (QStringLiteral ("app_name"), QApplication::applicationName ());
+  obj.insert (QStringLiteral ("log_path"), m_logBook.path ());
+  obj.insert (QStringLiteral ("data_dir"), m_config.writeable_data_dir ().absolutePath ());
+
+  QJsonArray bands;
+  if (ui && ui->bandComboBox)
+    {
+      auto const * frequencies = m_config.frequencies ();
+      for (int row = 0; row < ui->bandComboBox->count (); ++row)
+        {
+          QJsonObject b;
+          b.insert (QStringLiteral ("index"), row);
+          b.insert (QStringLiteral ("label"), ui->bandComboBox->itemText (row));
+          Frequency freq {0};
+          if (frequencies)
+            {
+              auto const source_index = frequencies->mapToSource (
+                frequencies->index (row, FrequencyList_v2_101::frequency_column));
+              if (source_index.isValid ())
+                {
+                  freq = frequencies->frequency_list ()[source_index.row ()].frequency_;
+                }
+            }
+          b.insert (QStringLiteral ("freq"), static_cast<qint64> (freq));
+          bands.append (b);
+        }
+    }
+  obj.insert (QStringLiteral ("bands"), bands);
+  return obj;
+}
+
+QJsonObject MainWindow::buildControlStatus () const
+{
+  QJsonObject obj;
+  obj.insert (QStringLiteral ("type"), QStringLiteral ("status"));
+  obj.insert (QStringLiteral ("dial_freq"), static_cast<qint64> (m_freqNominal));
+  obj.insert (QStringLiteral ("band"), m_config.bands ()->find (m_freqNominal));
+  obj.insert (QStringLiteral ("mode"), m_mode);
+  obj.insert (QStringLiteral ("my_call"), m_config.my_callsign ());
+  obj.insert (QStringLiteral ("my_grid"), m_config.my_grid ());
+  obj.insert (QStringLiteral ("dx_call"), m_hisCall);
+  obj.insert (QStringLiteral ("dx_grid"), m_hisGrid);
+  obj.insert (QStringLiteral ("report"), ui ? QString::number (ui->rptSpinBox->value ()) : QString {});
+  obj.insert (QStringLiteral ("tx_enabled"), ui ? ui->autoButton->isChecked () : false);
+  obj.insert (QStringLiteral ("transmitting"), m_transmitting);
+  obj.insert (QStringLiteral ("decoding"), m_decoderBusy);
+  obj.insert (QStringLiteral ("tuning"), m_tune);
+  obj.insert (QStringLiteral ("tx_even"), ui ? ui->txFirstCheckBox->isChecked () : true);
+  obj.insert (QStringLiteral ("hold_tx_freq"), ui ? ui->cbHoldTxFreq->isChecked () : false);
+  obj.insert (QStringLiteral ("tx_watchdog"), m_tx_watchdog);
+  obj.insert (QStringLiteral ("rx_df"), ui ? ui->RxFreqSpinBox->value () : 0);
+  obj.insert (QStringLiteral ("tx_df"), ui ? ui->TxFreqSpinBox->value () : 0);
+  obj.insert (QStringLiteral ("tr_period"), static_cast<int> (m_TRperiod));
+  obj.insert (QStringLiteral ("active_tx"), m_ntx);
+  obj.insert (QStringLiteral ("tx_message"), m_currentMessage.trimmed ());
+  obj.insert (QStringLiteral ("qso_progress"), static_cast<int> (m_QSOProgress));
+  obj.insert (QStringLiteral ("decode_freq_low"), decodeFreqLow ());
+  obj.insert (QStringLiteral ("decode_freq_high"), decodeFreqHigh ());
+  obj.insert (QStringLiteral ("log_prompt_open"), m_logDlg ? m_logDlg->isVisible () : false);
+
+  QJsonArray tx_msgs;
+  if (ui)
+    {
+      tx_msgs.append (ui->tx1->text ());
+      tx_msgs.append (ui->tx2->text ());
+      tx_msgs.append (ui->tx3->text ());
+      tx_msgs.append (ui->tx4->text ());
+      tx_msgs.append (ui->tx5->currentText ());
+      tx_msgs.append (ui->tx6->text ());
+    }
+  obj.insert (QStringLiteral ("tx_messages"), tx_msgs);
+  return obj;
+}
+
+void MainWindow::sendControlSnapshot (QLocalSocket * client)
+{
+  if (!m_controlServer || !client) return;
+  m_controlServer->sendToClient (client, buildControlHello ());
+  m_controlServer->sendToClient (client, buildControlStatus ());
+  m_controlServer->replayHistory (client);
+}
+
+void MainWindow::emitControlTx (QString const& message, int df)
+{
+  if (!m_controlServer || message.isEmpty ()) return;
+  QString mode_sym = QStringLiteral ("~");
+  if (m_mode == "FT4") mode_sym = QStringLiteral ("+");
+  else if (m_mode == "JT65") mode_sym = QStringLiteral ("#");
+  else if (m_mode == "JT9") mode_sym = QStringLiteral ("@");
+  else if (m_mode == "Q65") mode_sym = QStringLiteral (":");
+  else if (m_mode == "FST4") mode_sym = QStringLiteral ("`");
+  else if (m_mode == "MSK144") mode_sym = QStringLiteral ("&");
+
+  QJsonObject obj;
+  obj.insert (QStringLiteral ("type"), QStringLiteral ("tx"));
+  obj.insert (QStringLiteral ("is_new"), true);
+  obj.insert (QStringLiteral ("time"), QDateTime::currentDateTimeUtc ().toString (QStringLiteral ("hhmmss")));
+  obj.insert (QStringLiteral ("df"), df);
+  obj.insert (QStringLiteral ("mode"), mode_sym);
+  obj.insert (QStringLiteral ("message"), message);
+  m_controlServer->recordAndBroadcast (obj);
+}
+
+void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * client)
+{
+  auto const action = cmd.value (QStringLiteral ("cmd")).toString ();
+  auto const req_id = cmd.value (QStringLiteral ("id"));
+  auto replyAck = [&] (bool ok, QString const& detail = {}) {
+    if (!m_controlServer || !client) return;
+    if (req_id.isUndefined () && ok) return;
+    QJsonObject resp;
+    resp.insert (QStringLiteral ("type"), ok ? QStringLiteral ("ack") : QStringLiteral ("error"));
+    if (!req_id.isUndefined ()) resp.insert (QStringLiteral ("id"), req_id);
+    resp.insert (QStringLiteral ("cmd"), action);
+    if (!detail.isEmpty ()) resp.insert (QStringLiteral ("message"), detail);
+    m_controlServer->sendToClient (client, resp);
+  };
+
+  if (action == QStringLiteral ("snapshot"))
+    {
+      sendControlSnapshot (client);
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("reply"))
+    {
+      auto const raw = cmd.value (QStringLiteral ("raw")).toString ().trimmed ();
+      if (raw.isEmpty ())
+        {
+          replyAck (false, QStringLiteral ("Missing 'raw' decode line"));
+          return;
+        }
+      Qt::KeyboardModifiers modifiers = Qt::NoModifier;
+      if (cmd.value (QStringLiteral ("shift")).toBool (false)) modifiers |= Qt::ShiftModifier;
+      if (cmd.value (QStringLiteral ("ctrl")).toBool (false)) modifiers |= Qt::ControlModifier;
+      auto const enable_tx = cmd.value (QStringLiteral ("enable_tx")).toBool (true);
+
+      m_bMyCallStd = stdCall (m_config.my_callsign ());
+      m_bHisCallStd = stdCall (m_hisCall);
+      set_dateTimeQSO (-1);
+      m_bDoubleClicked = true;
+      DecodedText decoded {raw};
+      processMessage (decoded, modifiers);
+      bool const accepted = !m_bDoubleClicked;
+      m_bDoubleClicked = false;
+      if (accepted)
+        {
+          tx_watchdog (false);
+          if (enable_tx && !m_auto)
+            {
+              auto_tx_mode (true);
+            }
+          statusUpdate ();
+          replyAck (true);
+        }
+      else
+        {
+          replyAck (false, QStringLiteral ("Message ignored by processMessage"));
+        }
+      return;
+    }
+
+  if (action == QStringLiteral ("enable_tx"))
+    {
+      auto const enabled = cmd.value (QStringLiteral ("enabled")).toBool (true);
+      if (enabled) tx_watchdog (false);
+      auto_tx_mode (enabled);
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("halt_tx"))
+    {
+      auto const auto_only = cmd.value (QStringLiteral ("auto_only")).toBool (false);
+      if (auto_only)
+        {
+          auto_tx_mode (false);
+        }
+      else
+        {
+          on_stopTxButton_clicked ();
+        }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("call_cq"))
+    {
+      auto const text = cmd.value (QStringLiteral ("text")).toString ().trimmed ();
+      if (!text.isEmpty ())
+        {
+          ui->tx6->setText (text);
+        }
+      on_txb6_clicked ();
+      tx_watchdog (false);
+      if (cmd.value (QStringLiteral ("enable_tx")).toBool (true))
+        {
+          auto_tx_mode (true);
+        }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("select_tx"))
+    {
+      int const slot = cmd.value (QStringLiteral ("slot")).toInt (0);
+      bool const now = cmd.value (QStringLiteral ("now")).toBool (false);
+      if (slot < 1 || slot > 6)
+        {
+          replyAck (false, QStringLiteral ("slot must be 1..6"));
+          return;
+        }
+      if (now)
+        {
+          switch (slot)
+            {
+            case 1: on_txb1_clicked (); break;
+            case 2: on_txb2_clicked (); break;
+            case 3: on_txb3_clicked (); break;
+            case 4: on_txb4_clicked (); break;
+            case 5: on_txb5_clicked (); break;
+            case 6: on_txb6_clicked (); break;
+            }
+        }
+      else
+        {
+          switch (slot)
+            {
+            case 1: ui->txrb1->setChecked (true); break;
+            case 2: ui->txrb2->setChecked (true); break;
+            case 3: ui->txrb3->setChecked (true); break;
+            case 4: ui->txrb4->setChecked (true); break;
+            case 5: ui->txrb5->setChecked (true); break;
+            case 6: ui->txrb6->setChecked (true); break;
+            }
+        }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_tx_text"))
+    {
+      int const slot = cmd.value (QStringLiteral ("slot")).toInt (0);
+      auto const text = cmd.value (QStringLiteral ("text")).toString ();
+      switch (slot)
+        {
+        case 1: ui->tx1->setText (text); break;
+        case 2: ui->tx2->setText (text); break;
+        case 3: ui->tx3->setText (text); break;
+        case 4: ui->tx4->setText (text); break;
+        case 5: ui->tx5->setCurrentText (text); break;
+        case 6: ui->tx6->setText (text); break;
+        default:
+          replyAck (false, QStringLiteral ("slot must be 1..6"));
+          return;
+        }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_tx_even"))
+    {
+      ui->txFirstCheckBox->setChecked (cmd.value (QStringLiteral ("even")).toBool (true));
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_hold_tx"))
+    {
+      ui->cbHoldTxFreq->setChecked (cmd.value (QStringLiteral ("hold")).toBool (true));
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_tx_df"))
+    {
+      int const df = cmd.value (QStringLiteral ("df")).toInt (-1);
+      if (df < 100 || df > 4900)
+        {
+          replyAck (false, QStringLiteral ("df out of range (100..4900)"));
+          return;
+        }
+      ui->TxFreqSpinBox->setValue (df);
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_rx_df"))
+    {
+      int const df = cmd.value (QStringLiteral ("df")).toInt (-1);
+      if (df < 100 || df > 4900)
+        {
+          replyAck (false, QStringLiteral ("df out of range (100..4900)"));
+          return;
+        }
+      ui->RxFreqSpinBox->setValue (df);
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_band"))
+    {
+      int idx = -1;
+      if (cmd.contains (QStringLiteral ("index")))
+        {
+          idx = cmd.value (QStringLiteral ("index")).toInt (-1);
+        }
+      else if (cmd.contains (QStringLiteral ("band")))
+        {
+          auto const want = cmd.value (QStringLiteral ("band")).toString ().trimmed ();
+          for (int row = 0; row < ui->bandComboBox->count (); ++row)
+            {
+              if (ui->bandComboBox->itemText (row).compare (want, Qt::CaseInsensitive) == 0)
+                {
+                  idx = row;
+                  break;
+                }
+            }
+        }
+      if (idx < 0 || idx >= ui->bandComboBox->count ())
+        {
+          replyAck (false, QStringLiteral ("invalid band or index"));
+          return;
+        }
+      ui->bandComboBox->setCurrentIndex (idx);
+      on_bandComboBox_activated (idx);
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_decode_range"))
+    {
+      if (cmd.contains (QStringLiteral ("low")))
+        {
+          m_decodeFreqLow = cmd.value (QStringLiteral ("low")).toInt (-1);
+        }
+      if (cmd.contains (QStringLiteral ("high")))
+        {
+          m_decodeFreqHigh = cmd.value (QStringLiteral ("high")).toInt (5000);
+        }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("log_qso"))
+    {
+      auto const sub = cmd.value (QStringLiteral ("action")).toString (QStringLiteral ("accept"));
+      if (sub == QStringLiteral ("accept"))
+        {
+          if (!m_logDlg->isVisible ())
+            {
+              if (m_hisCall.trimmed ().isEmpty ())
+                {
+                  replyAck (false, QStringLiteral ("No DX call to log"));
+                  return;
+                }
+              on_logQSOButton_clicked ();
+            }
+          if (m_logDlg->isVisible ())
+            {
+              m_logDlg->accept ();
+            }
+        }
+      else if (sub == QStringLiteral ("reject"))
+        {
+          if (m_logDlg->isVisible ())
+            {
+              m_logDlg->reject ();
+            }
+        }
+      else if (sub == QStringLiteral ("open"))
+        {
+          on_logQSOButton_clicked ();
+        }
+      else
+        {
+          replyAck (false, QStringLiteral ("unknown log_qso action"));
+          return;
+        }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("tune"))
+    {
+      bool const enabled = cmd.value (QStringLiteral ("enabled")).toBool (!m_tune);
+      if (ui->tuneButton->isChecked () != enabled)
+        {
+          ui->tuneButton->click ();
+        }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("clear"))
+    {
+      int const window = cmd.value (QStringLiteral ("window")).toInt (2);
+      if (window == 0 || window == 2) ui->decodedTextBrowser->erase ();
+      if (window == 1 || window == 2) ui->decodedTextBrowser2->erase ();
+      replyAck (true);
+      return;
+    }
+
+  replyAck (false, QStringLiteral ("Unknown command: %1").arg (action));
 }

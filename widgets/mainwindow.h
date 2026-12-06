@@ -92,6 +92,9 @@ class FoxLogWindow;
 class CabrilloLogWindow;
 class ColorHighlighting;
 class MessageClient;
+class ControlServer;
+class QLocalSocket;
+class QJsonObject;
 class QTime;
 class WSPRBandHopping;
 class HelpTextWindow;
@@ -970,6 +973,7 @@ private:
   QProgressDialog m_optimizingProgress;
   QTimer m_heartbeat;
   MessageClient * m_messageClient;
+  ControlServer * m_controlServer;
   PSKReporter m_psk_Reporter;
   DisplayManual m_manual;
   QHash<QString, QVariant> m_pwrBandTxMemory; // Remembers power level by band
@@ -1044,6 +1048,11 @@ private:
   bool subProcessFailed (QProcess *, int exit_code, QProcess::ExitStatus);
   void subProcessError (QProcess *, QProcess::ProcessError);
   void statusUpdate () const;
+  QJsonObject buildControlHello () const;
+  QJsonObject buildControlStatus () const;
+  void sendControlSnapshot (QLocalSocket * client);
+  void handleControlCommand (QJsonObject const& cmd, QLocalSocket * client);
+  void emitControlTx (QString const& message, int df);
   void update_watchdog_label ();
   void invalidate_frequencies_filter ();
   void on_the_minute ();

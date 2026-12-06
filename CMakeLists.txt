@@ -257,6 +257,7 @@ set (wsjt_qt_CXXSRCS
   Transceiver/DXLabSuiteCommanderTransceiver.cpp
   Network/NetworkMessage.cpp
   Network/MessageClient.cpp
+  Network/ControlServer.cpp
   widgets/LettersSpinBox.cpp
   widgets/HintedSpinBox.cpp
   widgets/RestrictedSpinBox.cpp
