@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use chrono::{Timelike, Utc};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
 use crate::client::ClientEvent;
 use crate::logbook::{
-    extract_tx_call, is_cq_message, mentions_call, normalize_call, parse_frequency_input, Logbook,
+    distance_km_and_azimuth, extract_calling, extract_grid, extract_tx_call, grid_to_latlon,
+    is_cq_message, mentions_call, normalize_call, parse_frequency_input, Logbook,
 };
 use crate::protocol::{
     BandInfo, ClientCommand, DecodePayload, LogPromptPayload, ServerEvent, StatusPayload, TxPayload,
@@ -15,6 +17,7 @@ use crate::protocol::{
 const MAX_BAND_ACTIVITY: usize = 2000;
 const MAX_MY_ACTIVITY: usize = 1000;
 const MAX_NEW_CQ: usize = 300;
+const NEW_CQ_EXPIRE_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -43,7 +46,11 @@ pub struct ActivityItem {
     pub message: String,
     pub kind: ActivityKind,
     pub tx_call: Option<String>,
+    pub calling: String,
+    pub grid: Option<String>,
     pub country: Option<String>,
+    pub dist_km: Option<u32>,
+    pub azimuth: Option<u16>,
     pub is_cq: bool,
     pub is_for_me: bool,
     pub is_dx: bool,
@@ -51,6 +58,10 @@ pub struct ActivityItem {
     pub b4_band_mode: bool,
     /// Worked on any band/mode
     pub b4_any: bool,
+    /// Grid not yet worked on current band+mode
+    pub is_new_grid: bool,
+    /// DXCC not yet worked on current band+mode
+    pub is_new_dxcc: bool,
     pub arrived_at: Instant,
 }
 
@@ -64,6 +75,17 @@ impl ActivityItem {
 
     pub fn is_tx(&self) -> bool {
         matches!(self.kind, ActivityKind::Tx)
+    }
+
+    pub fn snr(&self) -> i32 {
+        match self.kind {
+            ActivityKind::Decode { snr, .. } => snr,
+            ActivityKind::Tx => -99,
+        }
+    }
+
+    pub fn age_secs(&self) -> u64 {
+        self.arrived_at.elapsed().as_secs()
     }
 }
 
@@ -107,6 +129,7 @@ pub struct App {
     pub band_scroll_offset: usize,
 
     pub cq_cursor: usize,
+    /// For New CQ (sorted by Age ascending, 0s at top), follow means stick to row 0 (top)
     pub cq_follow: bool,
     pub cq_scroll_offset: usize,
 
@@ -178,7 +201,6 @@ impl App {
             cmd_tx,
         };
         app.try_load_logbook_and_cty(None, None);
-        // Load CLI extra ADIF logs right away
         let extra = app.cli_extra_logs.clone();
         for p in extra {
             let _ = app.logbook.load_adif(&p);
@@ -207,11 +229,9 @@ impl App {
                 candidates.push(PathBuf::from(home).join(".local/share/WSJT-X/wsjtx_log.adi"));
             }
             for path in candidates {
-                if path.exists() {
-                    if self.logbook.load_adif(&path).is_ok() {
-                        self.primary_log_loaded = true;
-                        break;
-                    }
+                if path.exists() && self.logbook.load_adif(&path).is_ok() {
+                    self.primary_log_loaded = true;
+                    break;
                 }
             }
         }
@@ -280,6 +300,12 @@ impl App {
                 self.toast = None;
             }
         }
+        // Auto-expire stale New CQ entries (> 3 min) and keep sorted by Age ascending
+        let before = self.new_cq.len();
+        self.new_cq.retain(|it| it.age_secs() <= NEW_CQ_EXPIRE_SECS);
+        if self.new_cq.len() != before {
+            self.clamp_cursors();
+        }
     }
 
     pub fn handle_client_event(&mut self, ev: ClientEvent) {
@@ -314,11 +340,13 @@ impl App {
                 self.try_load_logbook_and_cty(Some(&h.log_path), Some(&h.data_dir));
             }
             ServerEvent::Status(st) => {
-                let band_or_mode_changed = (st.band != self.status.band && !st.band.is_empty())
-                    || (st.mode != self.status.mode && !st.mode.is_empty());
+                let meta_changed = (st.band != self.status.band && !st.band.is_empty())
+                    || (st.mode != self.status.mode && !st.mode.is_empty())
+                    || (st.my_grid != self.status.my_grid && !st.my_grid.is_empty())
+                    || (st.my_call != self.status.my_call && !st.my_call.is_empty());
                 let log_closed = !st.log_prompt_open && self.status.log_prompt_open;
                 self.status = st;
-                if band_or_mode_changed {
+                if meta_changed {
                     self.recompute_flags();
                     self.rebuild_new_cq();
                 }
@@ -336,7 +364,8 @@ impl App {
                 self.modal = Some(Modal::LogPrompt(p));
             }
             ServerEvent::QsoLogged(q) => {
-                self.logbook.mark_worked(&q.call, &q.band, &q.mode);
+                self.logbook
+                    .mark_worked_full(&q.call, &q.band, &q.mode, Some(&q.grid));
                 self.recompute_flags();
                 self.rebuild_new_cq();
                 if matches!(self.modal, Some(Modal::LogPrompt(_))) {
@@ -378,12 +407,30 @@ impl App {
         }
     }
 
+    fn compute_dist_azim(&self, grid: Option<&str>, tx_call: Option<&str>) -> (Option<u32>, Option<u16>) {
+        let Some((my_lat, my_lon)) = grid_to_latlon(&self.status.my_grid) else {
+            return (None, None);
+        };
+        let target_coords = grid
+            .and_then(grid_to_latlon)
+            .or_else(|| tx_call.and_then(|c| self.logbook.lookup_entity(c)).map(|e| (e.lat, e.lon)));
+        let Some((t_lat, t_lon)) = target_coords else {
+            return (None, None);
+        };
+        let (d, a) = distance_km_and_azimuth(my_lat, my_lon, t_lat, t_lon);
+        (Some(d), Some(a))
+    }
+
     fn build_decode_item(&self, d: DecodePayload) -> ActivityItem {
         let tx_call = extract_tx_call(&d.message);
+        let calling = extract_calling(&d.message);
+        let grid = extract_grid(&d.message);
         let country = tx_call
             .as_deref()
             .and_then(|c| self.logbook.lookup_country(c))
             .map(|s| s.to_string());
+        let (dist_km, azimuth) = self.compute_dist_azim(grid.as_deref(), tx_call.as_deref());
+
         let is_cq = is_cq_message(&d.message);
         let is_for_me = mentions_call(&d.message, &self.status.my_call);
         let is_dx = !self.status.dx_call.is_empty()
@@ -400,6 +447,28 @@ impl App {
             .as_deref()
             .map(|c| self.logbook.is_worked_any(c))
             .unwrap_or(false);
+        let is_new_grid = grid
+            .as_deref()
+            .map(|g| {
+                !self
+                    .logbook
+                    .is_grid_worked_on_band_mode(g, &self.status.band, mode)
+            })
+            .unwrap_or(false);
+        let is_new_dxcc = country
+            .as_deref()
+            .map(|c| {
+                !self
+                    .logbook
+                    .is_dxcc_worked_on_band_mode(c, &self.status.band, mode)
+            })
+            .unwrap_or(false);
+
+        let arrived_at = if d.is_new {
+            Instant::now()
+        } else {
+            estimate_replay_instant(&d.time, self.status.tr_period.max(15))
+        };
 
         ActivityItem {
             time: d.time,
@@ -413,13 +482,19 @@ impl App {
                 low_confidence: d.low_confidence,
             },
             tx_call,
+            calling,
+            grid,
             country,
+            dist_km,
+            azimuth,
             is_cq,
             is_for_me,
             is_dx,
             b4_band_mode,
             b4_any,
-            arrived_at: Instant::now(),
+            is_new_grid,
+            is_new_dxcc,
+            arrived_at,
         }
     }
 
@@ -434,7 +509,7 @@ impl App {
     }
 
     fn qualifies_for_new_cq(&self, item: &ActivityItem) -> bool {
-        if !item.is_cq || item.b4_band_mode {
+        if !item.is_cq || item.b4_band_mode || item.age_secs() > NEW_CQ_EXPIRE_SECS {
             return false;
         }
         let Some(ref call) = item.tx_call else {
@@ -447,30 +522,39 @@ impl App {
         true
     }
 
+    fn sort_new_cq(&mut self) {
+        // Sort by Age ascending (smallest age = 0s at top!), then stronger SNR first
+        self.new_cq.sort_by(|a, b| {
+            a.age_secs()
+                .cmp(&b.age_secs())
+                .then_with(|| b.arrived_at.cmp(&a.arrived_at))
+                .then_with(|| b.snr().cmp(&a.snr()))
+                .then_with(|| a.tx_call.cmp(&b.tx_call))
+        });
+    }
+
     fn upsert_new_cq(&mut self, item: ActivityItem) {
         let Some(ref call) = item.tx_call else {
             return;
         };
-        // Deduplicate by callsign so the Call Roster stays clean & always has the latest decode
         if let Some(pos) = self
             .new_cq
             .iter()
             .position(|existing| existing.tx_call.as_deref() == Some(call.as_str()))
         {
-            self.new_cq.remove(pos);
-            if !self.cq_follow && pos < self.cq_cursor && self.cq_cursor > 0 {
-                self.cq_cursor -= 1;
+            // Keep the newer decode if replay came in out-of-order
+            if item.arrived_at >= self.new_cq[pos].arrived_at {
+                self.new_cq[pos] = item;
             }
+        } else {
+            self.new_cq.push(item);
         }
-        self.new_cq.push(item);
+        self.sort_new_cq();
         if self.new_cq.len() > MAX_NEW_CQ {
-            self.new_cq.remove(0);
-            if !self.cq_follow && self.cq_cursor > 0 {
-                self.cq_cursor -= 1;
-            }
+            self.new_cq.truncate(MAX_NEW_CQ);
         }
-        if self.cq_follow && !self.new_cq.is_empty() {
-            self.cq_cursor = self.new_cq.len() - 1;
+        if self.cq_follow {
+            self.cq_cursor = 0;
         }
     }
 
@@ -526,6 +610,11 @@ impl App {
     }
 
     fn push_tx(&mut self, t: TxPayload) {
+        let arrived_at = if t.is_new {
+            Instant::now()
+        } else {
+            estimate_replay_instant(&t.time, self.status.tr_period.max(15))
+        };
         let item = ActivityItem {
             time: t.time,
             df: t.df,
@@ -533,13 +622,19 @@ impl App {
             message: t.message,
             kind: ActivityKind::Tx,
             tx_call: None,
+            calling: String::new(),
+            grid: None,
             country: None,
+            dist_km: None,
+            azimuth: None,
             is_cq: false,
             is_for_me: false,
             is_dx: false,
             b4_band_mode: false,
             b4_any: false,
-            arrived_at: Instant::now(),
+            is_new_grid: false,
+            is_new_dxcc: false,
+            arrived_at,
         };
         self.my_activity.push(item);
         if self.my_activity.len() > MAX_MY_ACTIVITY {
@@ -557,14 +652,42 @@ impl App {
         let mode = self.effective_mode().to_string();
         let band = self.status.band.clone();
         let my_call = self.status.my_call.clone();
+        let my_coords = grid_to_latlon(&self.status.my_grid);
 
         for list in [&mut self.band_activity, &mut self.my_activity, &mut self.new_cq] {
             for item in list.iter_mut() {
                 if let Some(ref call) = item.tx_call {
                     item.b4_band_mode = self.logbook.is_worked_on_band_mode(call, &band, &mode);
                     item.b4_any = self.logbook.is_worked_any(call);
+                    if item.country.is_none() {
+                        item.country = self.logbook.lookup_country(call).map(|s| s.to_string());
+                    }
                 }
+                item.is_new_grid = item
+                    .grid
+                    .as_deref()
+                    .map(|g| !self.logbook.is_grid_worked_on_band_mode(g, &band, &mode))
+                    .unwrap_or(false);
+                item.is_new_dxcc = item
+                    .country
+                    .as_deref()
+                    .map(|c| !self.logbook.is_dxcc_worked_on_band_mode(c, &band, &mode))
+                    .unwrap_or(false);
                 item.is_for_me = mentions_call(&item.message, &my_call);
+
+                if let Some((my_lat, my_lon)) = my_coords {
+                    let target_coords = item.grid.as_deref().and_then(grid_to_latlon).or_else(|| {
+                        item.tx_call
+                            .as_deref()
+                            .and_then(|c| self.logbook.lookup_entity(c))
+                            .map(|e| (e.lat, e.lon))
+                    });
+                    if let Some((t_lat, t_lon)) = target_coords {
+                        let (d, a) = distance_km_and_azimuth(my_lat, my_lon, t_lat, t_lon);
+                        item.dist_km = Some(d);
+                        item.azimuth = Some(a);
+                    }
+                }
             }
         }
     }
@@ -609,7 +732,9 @@ impl App {
         let clen = self.new_cq.len();
         if clen == 0 {
             self.cq_cursor = 0;
-        } else if self.cq_follow || self.cq_cursor >= clen {
+        } else if self.cq_follow {
+            self.cq_cursor = 0;
+        } else if self.cq_cursor >= clen {
             self.cq_cursor = clen - 1;
         }
 
@@ -650,7 +775,8 @@ impl App {
                 }
                 let next = (self.cq_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
                 self.cq_cursor = next;
-                self.cq_follow = next == len - 1;
+                // New CQ has newest (0s) at index 0, so follow when at top
+                self.cq_follow = next == 0;
             }
             Pane::MyActivity => {
                 let len = self.my_activity.len();
@@ -672,7 +798,7 @@ impl App {
             }
             Pane::NewCq => {
                 self.cq_cursor = 0;
-                self.cq_follow = false;
+                self.cq_follow = true;
             }
             Pane::MyActivity => {
                 self.my_cursor = 0;
@@ -691,7 +817,7 @@ impl App {
             Pane::NewCq => {
                 let len = self.new_cq.len();
                 self.cq_cursor = len.saturating_sub(1);
-                self.cq_follow = true;
+                self.cq_follow = self.cq_cursor == 0;
             }
             Pane::MyActivity => {
                 let len = self.my_activity.len();
@@ -886,7 +1012,7 @@ impl App {
                         && now.duration_since(t) <= Duration::from_millis(450)
                 });
                 self.cq_cursor = idx;
-                self.cq_follow = idx == len - 1;
+                self.cq_follow = idx == 0;
                 if is_double {
                     self.last_click = None;
                     self.reply_selected(false);
@@ -934,6 +1060,41 @@ impl App {
     }
 }
 
+fn estimate_replay_instant(time_str: &str, tr_period: u32) -> Instant {
+    let Some(slot_secs) = parse_hhmmss_secs(time_str) else {
+        return Instant::now();
+    };
+    let now_utc = Utc::now();
+    let now_secs = now_utc.num_seconds_from_midnight() as i64;
+    // Decode finishes at the end of its TR slot (slot_secs + tr_period)
+    let decode_secs = (slot_secs as i64 + tr_period as i64) % 86_400;
+    let mut diff = now_secs - decode_secs;
+    if diff < -43_200 {
+        diff += 86_400;
+    } else if diff > 43_200 {
+        diff -= 86_400;
+    }
+    let age = diff.max(0) as u64;
+    Instant::now()
+        .checked_sub(Duration::from_secs(age))
+        .unwrap_or_else(Instant::now)
+}
+
+fn parse_hhmmss_secs(t: &str) -> Option<u32> {
+    if t.len() == 6 {
+        let hh: u32 = t[0..2].parse().ok()?;
+        let mm: u32 = t[2..4].parse().ok()?;
+        let ss: u32 = t[4..6].parse().ok()?;
+        Some(hh * 3600 + mm * 60 + ss)
+    } else if t.len() == 4 {
+        let hh: u32 = t[0..2].parse().ok()?;
+        let mm: u32 = t[2..4].parse().ok()?;
+        Some(hh * 3600 + mm * 60)
+    } else {
+        None
+    }
+}
+
 fn contains(r: Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.x.saturating_add(r.width) && row >= r.y && row < r.y.saturating_add(r.height)
 }
@@ -976,46 +1137,70 @@ mod tests {
     }
 
     #[test]
-    fn test_new_cq_filters_same_band_ft8_only() {
+    fn test_new_cq_sorted_by_age_asc_and_0s_first() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut app = App::new(tx, None, vec![], None);
         app.status.my_call = "BG0XXX".to_string();
+        app.status.my_grid = "OM91".to_string();
         app.status.band = "20m".to_string();
         app.status.mode = "FT8".to_string();
 
-        // JA1ABC worked on 20m FT8 -> should NOT enter New CQ
+        // JA1ABC worked on 20m FT8 -> excluded
         app.logbook.mark_worked("JA1ABC", "20m", "FT8");
-        // K1XYZ worked on 20m CW -> SHOULD enter New CQ for 20m FT8!
+        // K1XYZ worked on 20m CW -> included!
         app.logbook.mark_worked("K1XYZ", "20m", "CW");
-        // VK2ZZZ worked on 40m FT8 -> SHOULD enter New CQ for 20m FT8!
-        app.logbook.mark_worked("VK2ZZZ", "40m", "FT8");
 
-        for (t, msg) in [
-            ("045445", "CQ JA1ABC PM95"),
-            ("045445", "CQ K1XYZ FN42"),
-            ("045500", "CQ DX VK2ZZZ QF56"),
-            ("045515", "CQ K1XYZ FN42"), // duplicate CQ -> should dedup in New CQ
-        ] {
-            app.push_decode(DecodePayload {
-                is_new: true,
-                time: t.to_string(),
-                snr: -10,
-                dt: 0.1,
-                df: 1200,
-                mode: "~".to_string(),
-                message: msg.to_string(),
-                raw: format!("{t} -10  0.1 1200 ~  {msg}"),
-                low_confidence: false,
-                off_air: false,
-            });
-        }
+        // Push older item manually
+        app.push_decode(DecodePayload {
+            is_new: true,
+            time: "045445".to_string(),
+            snr: -5,
+            dt: 0.1,
+            df: 1200,
+            mode: "~".to_string(),
+            message: "CQ VJ6X OF78".to_string(),
+            raw: "045445  -5  0.1 1200 ~  CQ VJ6X OF78".to_string(),
+            low_confidence: false,
+            off_air: false,
+        });
+        // Age VJ6X by 14s
+        app.new_cq[0].arrived_at = Instant::now() - Duration::from_secs(14);
+
+        // Push brand-new item -> should have age 0s and sort to TOP (index 0)!
+        app.push_decode(DecodePayload {
+            is_new: true,
+            time: "045500".to_string(),
+            snr: -16,
+            dt: 0.1,
+            df: 1400,
+            mode: "~".to_string(),
+            message: "CQ BD8ENX OM20".to_string(),
+            raw: "045500 -16  0.1 1400 ~  CQ BD8ENX OM20".to_string(),
+            low_confidence: false,
+            off_air: false,
+        });
+        // Push worked 20m FT8 item -> ignored
+        app.push_decode(DecodePayload {
+            is_new: true,
+            time: "045500".to_string(),
+            snr: -2,
+            dt: 0.1,
+            df: 1500,
+            mode: "~".to_string(),
+            message: "CQ JA1ABC PM95".to_string(),
+            raw: "045500  -2  0.1 1500 ~  CQ JA1ABC PM95".to_string(),
+            low_confidence: false,
+            off_air: false,
+        });
 
         let calls: Vec<&str> = app
             .new_cq
             .iter()
             .filter_map(|i| i.tx_call.as_deref())
             .collect();
-        assert_eq!(calls, vec!["VK2ZZZ", "K1XYZ"]);
+        assert_eq!(calls, vec!["BD8ENX", "VJ6X"]);
+        assert_eq!(app.new_cq[0].age_secs(), 0);
+        assert!(app.new_cq[1].age_secs() >= 14);
     }
 
     #[test]

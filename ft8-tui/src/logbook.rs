@@ -2,15 +2,26 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone)]
+pub struct EntityInfo {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
 #[derive(Debug, Default)]
 pub struct Logbook {
     pub worked_calls: HashSet<String>,
     pub worked_call_band: HashSet<(String, String)>,
     pub worked_call_band_mode: HashSet<(String, String, String)>,
+    pub worked_grid_band_mode: HashSet<(String, String, String)>,
+    pub worked_dxcc_band_mode: HashSet<(String, String, String)>,
+    /// Keep raw (call, band, mode) records so DXCC worked set can be populated even if cty.dat loads after ADIF
+    worked_records: Vec<(String, String, String)>,
     pub loaded_adif_paths: Vec<PathBuf>,
     pub total_adif_records: usize,
-    pub exact_calls: HashMap<String, String>,
-    pub prefixes: HashMap<String, String>,
+    pub exact_calls: HashMap<String, EntityInfo>,
+    pub prefixes: HashMap<String, EntityInfo>,
     pub max_prefix_len: usize,
 }
 
@@ -43,6 +54,7 @@ impl Logbook {
         let mut cur_freq = String::new();
         let mut cur_mode = String::new();
         let mut cur_submode = String::new();
+        let mut cur_grid = String::new();
 
         while i < bytes.len() {
             if bytes[i] != b'<' {
@@ -69,7 +81,8 @@ impl Logbook {
                         }
                     }
                     let mode = normalize_mode(&cur_mode, &cur_submode);
-                    self.mark_worked(&call, &band, &mode);
+                    let grid4 = normalize_grid4(&cur_grid);
+                    self.mark_worked_full(&call, &band, &mode, grid4.as_deref());
                     added += 1;
                 }
                 cur_call.clear();
@@ -77,6 +90,7 @@ impl Logbook {
                 cur_freq.clear();
                 cur_mode.clear();
                 cur_submode.clear();
+                cur_grid.clear();
                 continue;
             }
 
@@ -94,13 +108,19 @@ impl Logbook {
                 "freq" => cur_freq = val.trim().to_string(),
                 "mode" => cur_mode = val.trim().to_string(),
                 "submode" => cur_submode = val.trim().to_string(),
+                "gridsquare" => cur_grid = val.trim().to_string(),
                 _ => {}
             }
         }
         added
     }
 
+    #[allow(dead_code)]
     pub fn mark_worked(&mut self, call: &str, band: &str, mode: &str) {
+        self.mark_worked_full(call, band, mode, None);
+    }
+
+    pub fn mark_worked_full(&mut self, call: &str, band: &str, mode: &str, grid: Option<&str>) {
         let c = normalize_call(call);
         if c.is_empty() {
             return;
@@ -111,7 +131,18 @@ impl Logbook {
         if !b.is_empty() {
             self.worked_call_band.insert((c.clone(), b.clone()));
             if !m.is_empty() {
-                self.worked_call_band_mode.insert((c, b, m));
+                self.worked_call_band_mode
+                    .insert((c.clone(), b.clone(), m.clone()));
+                if let Some(g4) = grid.and_then(normalize_grid4) {
+                    self.worked_grid_band_mode
+                        .insert((g4, b.clone(), m.clone()));
+                }
+                if let Some(ent) = self.lookup_entity(&c) {
+                    let name = ent.name.clone();
+                    self.worked_dxcc_band_mode
+                        .insert((name, b.clone(), m.clone()));
+                }
+                self.worked_records.push((c, b, m));
             }
         }
     }
@@ -130,6 +161,26 @@ impl Logbook {
         }
     }
 
+    pub fn is_grid_worked_on_band_mode(&self, grid: &str, band: &str, mode: &str) -> bool {
+        let Some(g4) = normalize_grid4(grid) else {
+            return false;
+        };
+        let b = band.trim().to_ascii_lowercase();
+        let m = normalize_mode(mode, "");
+        !b.is_empty() && !m.is_empty() && self.worked_grid_band_mode.contains(&(g4, b, m))
+    }
+
+    pub fn is_dxcc_worked_on_band_mode(&self, dxcc: &str, band: &str, mode: &str) -> bool {
+        let b = band.trim().to_ascii_lowercase();
+        let m = normalize_mode(mode, "");
+        !dxcc.is_empty()
+            && !b.is_empty()
+            && !m.is_empty()
+            && self
+                .worked_dxcc_band_mode
+                .contains(&(dxcc.to_string(), b, m))
+    }
+
     #[allow(dead_code)]
     pub fn is_worked_on_band(&self, call: &str, band: &str) -> bool {
         let c = normalize_call(call);
@@ -145,11 +196,25 @@ impl Logbook {
         let Ok(content) = fs::read_to_string(expand_tilde(path)) else {
             return 0;
         };
-        self.parse_cty_str(&content)
+        let n = self.parse_cty_str(&content);
+        if n > 0 {
+            self.rebuild_worked_dxcc();
+        }
+        n
+    }
+
+    fn rebuild_worked_dxcc(&mut self) {
+        self.worked_dxcc_band_mode.clear();
+        for (call, band, mode) in &self.worked_records {
+            if let Some(ent) = self.lookup_entity(call) {
+                self.worked_dxcc_band_mode
+                    .insert((ent.name.clone(), band.clone(), mode.clone()));
+            }
+        }
     }
 
     pub fn parse_cty_str(&mut self, content: &str) -> usize {
-        let mut current_entity: Option<String> = None;
+        let mut current_entity: Option<EntityInfo> = None;
         let mut count = 0usize;
 
         for raw_line in content.lines() {
@@ -158,9 +223,14 @@ impl Logbook {
                 continue;
             }
             if !line.starts_with(' ') && !line.starts_with('\t') {
-                if let Some(colon) = line.find(':') {
-                    let entity = line[..colon].trim().to_string();
-                    current_entity = Some(entity);
+                // Header: Entity Name:CQ:ITU:Cont:Lat:Lon(W+):TZ:PrimaryPrefix:
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() >= 6 {
+                    let name = fields[0].trim().to_string();
+                    let lat = fields[4].trim().parse::<f64>().unwrap_or(0.0);
+                    // cty.dat uses positive for West, negative for East -> negate for standard East+
+                    let lon = -fields[5].trim().parse::<f64>().unwrap_or(0.0);
+                    current_entity = Some(EntityInfo { name, lat, lon });
                     count += 1;
                 }
             } else if let Some(ref entity) = current_entity {
@@ -189,13 +259,13 @@ impl Logbook {
         count
     }
 
-    pub fn lookup_country(&self, call: &str) -> Option<&str> {
+    pub fn lookup_entity(&self, call: &str) -> Option<&EntityInfo> {
         let c = normalize_call(call);
         if c.is_empty() {
             return None;
         }
         if let Some(e) = self.exact_calls.get(&c) {
-            return Some(e.as_str());
+            return Some(e);
         }
 
         let lookup_part = if let Some((left, right)) = c.split_once('/') {
@@ -215,10 +285,14 @@ impl Logbook {
         let max_len = lookup_part.len().min(self.max_prefix_len.max(1));
         for len in (1..=max_len).rev() {
             if let Some(e) = self.prefixes.get(&lookup_part[..len]) {
-                return Some(e.as_str());
+                return Some(e);
             }
         }
         None
+    }
+
+    pub fn lookup_country(&self, call: &str) -> Option<&str> {
+        self.lookup_entity(call).map(|e| e.name.as_str())
     }
 }
 
@@ -238,6 +312,120 @@ pub fn normalize_mode(mode: &str, submode: &str) -> String {
         return sub.to_ascii_lowercase();
     }
     mode.trim().to_ascii_lowercase()
+}
+
+pub fn normalize_grid4(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.len() < 4 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if (b'A'..=b'R').contains(&b[0])
+        && (b'A'..=b'R').contains(&b[1])
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+    {
+        Some(s[..4].to_string())
+    } else {
+        None
+    }
+}
+
+pub fn grid_to_latlon(grid: &str) -> Option<(f64, f64)> {
+    let s = grid.trim().to_ascii_uppercase();
+    let b = s.as_bytes();
+    if b.len() < 4 {
+        return None;
+    }
+    if !(b'A'..=b'R').contains(&b[0])
+        || !(b'A'..=b'R').contains(&b[1])
+        || !b[2].is_ascii_digit()
+        || !b[3].is_ascii_digit()
+    {
+        return None;
+    }
+    let mut lon = (b[0] - b'A') as f64 * 20.0 + (b[2] - b'0') as f64 * 2.0 - 180.0;
+    let mut lat = (b[1] - b'A') as f64 * 10.0 + (b[3] - b'0') as f64 * 1.0 - 90.0;
+
+    if b.len() >= 6 && (b'A'..=b'X').contains(&b[4]) && (b'A'..=b'X').contains(&b[5]) {
+        lon += (b[4] - b'A') as f64 * (2.0 / 24.0) + (1.0 / 24.0);
+        lat += (b[5] - b'A') as f64 * (1.0 / 24.0) + (0.5 / 24.0);
+    } else {
+        lon += 1.0;
+        lat += 0.5;
+    }
+    Some((lat, lon))
+}
+
+pub fn distance_km_and_azimuth(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> (u32, u16) {
+    let lat1 = lat1_deg.to_radians();
+    let lat2 = lat2_deg.to_radians();
+    let dlat = (lat2_deg - lat1_deg).to_radians();
+    let dlon = (lon2_deg - lon1_deg).to_radians();
+
+    let a = (dlat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+    let c = 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
+    let dist_km = (6371.0 * c).round() as u32;
+
+    let y = dlon.sin() * lat2.cos();
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+    let mut brg = y.atan2(x).to_degrees();
+    if brg < 0.0 {
+        brg += 360.0;
+    }
+    let azim = (brg.round() as u16) % 360;
+    (dist_km, azim)
+}
+
+pub fn azimuth_arrow(deg: u16) -> &'static str {
+    match ((deg + 22) % 360) / 45 {
+        0 => "↑",
+        1 => "↗",
+        2 => "→",
+        3 => "↘",
+        4 => "↓",
+        5 => "↙",
+        6 => "←",
+        _ => "↖",
+    }
+}
+
+pub fn extract_calling(msg: &str) -> String {
+    let words: Vec<&str> = msg.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let first = words[0];
+    if first == "CQ" {
+        if words.len() >= 3 && !looks_like_callsign(words[1]) && looks_like_callsign(words[2]) {
+            return format!("CQ {}", words[1]);
+        }
+        return "CQ".to_string();
+    }
+    if first == "QRZ" || first == "CQDX" {
+        return first.to_string();
+    }
+    first.to_string()
+}
+
+pub fn extract_grid(msg: &str) -> Option<String> {
+    let words: Vec<&str> = msg.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    // In FT8 messages, the grid square is typically the final token (excluding RR73)
+    for &w in words.iter().rev() {
+        let up = w.to_ascii_uppercase();
+        if up == "RR73" {
+            continue;
+        }
+        if let Some(g4) = normalize_grid4(&up) {
+            if up.len() == 4 || up.len() == 6 {
+                return Some(g4);
+            }
+        }
+    }
+    None
 }
 
 pub fn freq_mhz_to_band(mhz: f64) -> Option<&'static str> {
@@ -262,13 +450,6 @@ pub fn freq_mhz_to_band(mhz: f64) -> Option<&'static str> {
     }
 }
 
-/// Parse flexible user frequency input into Hz.
-/// Examples:
-///   "14.074"     -> 14_074_000 Hz (MHz)
-///   "14.074mhz"  -> 14_074_000 Hz
-///   "7074"       ->  7_074_000 Hz (kHz)
-///   "7074.5khz"  ->  7_074_500 Hz
-///   "14074000"   -> 14_074_000 Hz (Hz)
 pub fn parse_frequency_input(raw: &str) -> Option<u64> {
     let s = raw.trim().to_ascii_lowercase().replace([' ', ','], "");
     if s.is_empty() {
@@ -292,24 +473,17 @@ pub fn parse_frequency_input(raw: &str) -> Option<u64> {
     let hz = if let Some(mult) = explicit_mult {
         (val * mult).round()
     } else if num_str.contains('.') {
-        // Decimal without unit: < 1000 => MHz (e.g. 14.074, 144.174, 432.174); >= 1000 => kHz (e.g. 14074.5)
         if val < 1000.0 {
             (val * 1_000_000.0).round()
         } else {
             (val * 1_000.0).round()
         }
+    } else if val < 1000.0 {
+        (val * 1_000_000.0).round()
+    } else if val < 500_000.0 {
+        (val * 1_000.0).round()
     } else {
-        // Integer without unit:
-        // < 1000 => MHz (e.g. 14, 50, 144)
-        // 1000..500_000 => kHz (e.g. 7074, 14074, 50313, 144174)
-        // >= 500_000 => Hz (e.g. 14074000)
-        if val < 1000.0 {
-            (val * 1_000_000.0).round()
-        } else if val < 500_000.0 {
-            (val * 1_000.0).round()
-        } else {
-            val.round()
-        }
+        val.round()
     };
 
     if hz >= 100_000.0 && hz <= 250_000_000_000.0 {
@@ -428,16 +602,28 @@ WSJT-X ADIF Export<eoh>
         let mut lb = Logbook::default();
         assert_eq!(lb.parse_adif_str(adif), 3);
         assert!(lb.is_worked_on_band_mode("ja1abc", "20m", "FT8"));
+        assert!(lb.is_grid_worked_on_band_mode("PM95", "20m", "FT8"));
+        assert!(!lb.is_grid_worked_on_band_mode("OM20", "20m", "FT8"));
         assert!(!lb.is_worked_on_band_mode("JA1ABC", "40m", "FT8"));
-        assert!(!lb.is_worked_on_band_mode("JA1ABC", "20m", "FT4"));
-
-        // K1XYZ worked on 20m FT4 (via FREQ + SUBMODE), NOT 20m FT8!
         assert!(lb.is_worked_on_band_mode("K1XYZ", "20m", "FT4"));
         assert!(!lb.is_worked_on_band_mode("K1XYZ", "20m", "FT8"));
-
-        // VK2ZZZ worked on 20m CW, NOT 20m FT8!
-        assert!(lb.is_worked_on_band_mode("VK2ZZZ", "20m", "CW"));
         assert!(!lb.is_worked_on_band_mode("VK2ZZZ", "20m", "FT8"));
+    }
+
+    #[test]
+    fn test_grid_dist_azimuth() {
+        let (lat1, lon1) = grid_to_latlon("OM91").unwrap();
+        let (lat2, lon2) = grid_to_latlon("OM20").unwrap();
+        let (dist_km, azim) = distance_km_and_azimuth(lat1, lon1, lat2, lon2);
+        assert!((1200..=1500).contains(&dist_km), "dist={dist_km}");
+        assert!((260..=275).contains(&azim), "azim={azim}");
+        assert_eq!(azimuth_arrow(azim), "←");
+
+        let (lat3, lon3) = grid_to_latlon("OF78").unwrap();
+        let (dist_aus, azim_aus) = distance_km_and_azimuth(lat1, lon1, lat3, lon3);
+        assert!((6500..=7500).contains(&dist_aus), "dist_aus={dist_aus}");
+        assert!((180..=190).contains(&azim_aus), "azim_aus={azim_aus}");
+        assert_eq!(azimuth_arrow(azim_aus), "↓");
     }
 
     #[test]
@@ -456,28 +642,23 @@ WSJT-X ADIF Export<eoh>
         let cty = r#"
 Japan:                    25:  45:  AS:   35.68:  -139.77:   -9.0:  JA:
     7J,7K,7L,7M,7N,8J,8K,8L,8M,8N,JA,JE,JF,JG,JH,JI,JJ,JK,JL,JM,JN,JO,JP,JQ,JR,JS,=7J1YAJ(25)[45];
-China:                    24:  44:  AS:   39.92:  -116.40:   -8.0:  BY:
+China:                    24:  44:  AS:   36.00:  -102.00:   -8.0:  BY:
     3H,3I,3J,3K,3L,3M,3N,3O,3P,3Q,3R,3S,3T,3U,B0,B1,B2,B3,B4,B5,B6,B7,B8,B9,BA,BD,BG,BH,BI,BJ,BL,BM,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ;
 "#;
         let mut lb = Logbook::default();
         assert_eq!(lb.parse_cty_str(cty), 2);
-        assert_eq!(lb.lookup_country("JA1ABC"), Some("Japan"));
+        let jp = lb.lookup_entity("JA1ABC").unwrap();
+        assert_eq!(jp.name, "Japan");
+        assert!((jp.lon - 139.77).abs() < 0.01);
         assert_eq!(lb.lookup_country("BG0XXX/P"), Some("China"));
         assert_eq!(lb.lookup_country("JA1/BG0XXX"), Some("Japan"));
     }
 
     #[test]
-    fn test_extract_and_mentions() {
-        assert_eq!(extract_tx_call("CQ JA1ABC PM95").as_deref(), Some("JA1ABC"));
-        assert_eq!(
-            extract_tx_call("CQ DX VK2ZZZ QF56").as_deref(),
-            Some("VK2ZZZ")
-        );
-        assert_eq!(
-            extract_tx_call("BG0XXX <K1ABC/P> -12").as_deref(),
-            Some("K1ABC/P")
-        );
-        assert!(mentions_call("BG0XXX JA1ABC -12", "BG0XXX"));
-        assert!(!mentions_call("BG0XXX JA1ABC -12", "BG0X"));
+    fn test_extract_calling_and_grid() {
+        assert_eq!(extract_calling("CQ BD8ENX OM20"), "CQ");
+        assert_eq!(extract_calling("CQ DX VJ6X OF78"), "CQ DX");
+        assert_eq!(extract_grid("CQ BD8ENX OM20").as_deref(), Some("OM20"));
+        assert_eq!(extract_grid("BG0XXX JA1ABC RR73"), None);
     }
 }

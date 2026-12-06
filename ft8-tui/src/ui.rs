@@ -2,11 +2,13 @@ use chrono::Utc;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+};
 use ratatui::Frame;
 
 use crate::app::{ActivityItem, ActivityKind, App, Modal, Pane};
-use crate::logbook::parse_frequency_input;
+use crate::logbook::{azimuth_arrow, parse_frequency_input};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.clamp_cursors();
@@ -276,12 +278,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 fn draw_panes(f: &mut Frame, app: &mut App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(area);
 
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(cols[1]);
 
     draw_band_activity(f, app, cols[0]);
@@ -412,6 +414,14 @@ fn draw_band_activity(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
+fn format_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
 fn draw_new_cq(f: &mut Frame, app: &mut App, area: Rect) {
     let active = app.active_pane == Pane::NewCq;
     let total = app.new_cq.len();
@@ -422,7 +432,7 @@ fn draw_new_cq(f: &mut Frame, app: &mut App, area: Rect) {
         &app.status.band
     };
     let title = format!(
-        " New CQ [{band_label} {}] ({total}){} ",
+        " Call Roster · New CQ [{band_label} {}] ({total}){} ",
         app.effective_mode(),
         if !app.cq_follow && total > 0 {
             " [PAUSED]"
@@ -450,9 +460,15 @@ fn draw_new_cq(f: &mut Frame, app: &mut App, area: Rect) {
         }));
 
     let inner = block.inner(area);
-    app.cq_list_area = inner;
+    // Data rows start 1 line below the table header row
+    app.cq_list_area = Rect {
+        x: inner.x,
+        y: inner.y.saturating_add(1),
+        width: inner.width,
+        height: inner.height.saturating_sub(1),
+    };
 
-    let visible_rows = inner.height as usize;
+    let visible_rows = app.cq_list_area.height as usize;
     let selected = if total == 0 {
         None
     } else {
@@ -462,21 +478,141 @@ fn draw_new_cq(f: &mut Frame, app: &mut App, area: Rect) {
     let offset = compute_scroll_offset(total, selected, app.cq_scroll_offset, visible_rows);
     app.cq_scroll_offset = offset;
 
-    let items: Vec<ListItem> = app
+    let header_style = Style::default()
+        .fg(Color::White)
+        .bg(Color::Rgb(35, 38, 46))
+        .add_modifier(Modifier::BOLD);
+
+    let header = Row::new(vec![
+        Cell::from("Callsign"),
+        Cell::from("Calling"),
+        Cell::from("Grid"),
+        Cell::from("DXCC"),
+        Cell::from("  dB"),
+        Cell::from("Dist(km)"),
+        Cell::from("Azim"),
+        Cell::from(" Age ▲"),
+    ])
+    .style(header_style);
+
+    let rows: Vec<Row> = app
         .new_cq
         .iter()
         .enumerate()
         .map(|(vis_idx, item)| {
             let is_sel = active && selected == Some(vis_idx);
-            render_activity_item(item, is_sel, false, true)
+            let call_text = format!(
+                "{}{}",
+                if is_sel { "►" } else { " " },
+                item.tx_call.as_deref().unwrap_or("---")
+            );
+            let calling_text = item.calling.clone();
+            let grid_text = item
+                .grid
+                .as_deref()
+                .map(|g| format!(" {g} "))
+                .unwrap_or_else(|| "  --  ".to_string());
+            let dxcc_text = item
+                .country
+                .as_deref()
+                .map(|c| format!(" {c}"))
+                .unwrap_or_else(|| " ---".to_string());
+            let db_text = format!("{:>4}", item.snr());
+            let dist_text = item
+                .dist_km
+                .map(|d| format!("{d:>7}"))
+                .unwrap_or_else(|| "     --".to_string());
+            let azim_text = item
+                .azimuth
+                .map(|a| format!("{a:>3}° {}", azimuth_arrow(a)))
+                .unwrap_or_else(|| "   --".to_string());
+            let age = item.age_secs();
+            let age_text = format!("{:>6}", format_age(age));
+
+            if is_sel {
+                let sel_style = Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD);
+                Row::new(vec![
+                    Cell::from(call_text),
+                    Cell::from(calling_text),
+                    Cell::from(grid_text),
+                    Cell::from(dxcc_text),
+                    Cell::from(db_text),
+                    Cell::from(dist_text),
+                    Cell::from(azim_text),
+                    Cell::from(age_text),
+                ])
+                .style(sel_style)
+            } else {
+                let grid_style = if item.grid.is_some() && item.is_new_grid {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                };
+                let dxcc_style = if item.country.is_some() && item.is_new_dxcc {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Rgb(215, 135, 0))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Rgb(255, 175, 0))
+                };
+                let age_style = if age <= 15 {
+                    Style::default()
+                        .fg(Color::LightGreen)
+                        .add_modifier(Modifier::BOLD)
+                } else if age <= 45 {
+                    Style::default().fg(Color::White)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+
+                Row::new(vec![
+                    Cell::from(call_text).style(
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Cell::from(calling_text).style(Style::default().fg(Color::LightGreen)),
+                    Cell::from(grid_text).style(grid_style),
+                    Cell::from(dxcc_text).style(dxcc_style),
+                    Cell::from(db_text).style(
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Cell::from(dist_text).style(Style::default().fg(Color::Cyan)),
+                    Cell::from(azim_text).style(Style::default().fg(Color::Yellow)),
+                    Cell::from(age_text).style(age_style),
+                ])
+            }
         })
         .collect();
 
-    let list = List::new(items).block(block);
-    let mut state = ListState::default()
+    let widths = [
+        Constraint::Length(11), // Callsign
+        Constraint::Length(7),  // Calling
+        Constraint::Length(6),  // Grid
+        Constraint::Min(11),    // DXCC
+        Constraint::Length(4),  // dB
+        Constraint::Length(8),  // Dist(km)
+        Constraint::Length(7),  // Azim
+        Constraint::Length(6),  // Age ▲
+    ];
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .block(block);
+    let mut state = TableState::default()
         .with_selected(selected)
         .with_offset(offset);
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_stateful_widget(table, area, &mut state);
 }
 
 fn draw_my_activity(f: &mut Frame, app: &mut App, area: Rect) {
