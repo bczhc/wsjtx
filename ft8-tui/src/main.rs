@@ -333,10 +333,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 } else {
                     app.status.tx_power.clone()
                 };
+                let mut grid = app.status.dx_grid.clone();
+                if grid.trim().is_empty() {
+                    if let Some(found) = app.lookup_session_grid(&app.status.dx_call) {
+                        grid = found.clone();
+                        app.set_toast(format!("Auto-filled Grid {found} from Band Activity"), false);
+                    }
+                }
                 app.modal = Some(Modal::LogPrompt(LogForm::from_prompt(
                     crate::protocol::LogPromptPayload {
                         call: app.status.dx_call.clone(),
-                        grid: app.status.dx_grid.clone(),
+                        grid,
                         mode: app.status.mode.clone(),
                         freq: app.status.dial_freq + app.status.tx_df as u64,
                         rpt_sent: app.status.report.clone(),

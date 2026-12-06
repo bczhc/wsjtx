@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -168,6 +169,8 @@ pub struct App {
     pub band_activity: Vec<ActivityItem>,
     pub new_cq: Vec<ActivityItem>,
     pub my_activity: Vec<ActivityItem>,
+    /// Live session cache of callsign -> latest observed grid (survives clearing panes)
+    pub session_grids: HashMap<String, String>,
 
     pub active_pane: Pane,
     pub last_right_pane: Pane,
@@ -234,6 +237,7 @@ impl App {
             band_activity: Vec::new(),
             new_cq: Vec::new(),
             my_activity: Vec::new(),
+            session_grids: HashMap::new(),
             active_pane: Pane::BandActivity,
             last_right_pane: Pane::NewCq,
             band_cursor: 0,
@@ -433,6 +437,12 @@ impl App {
                 self.search_focused = false;
                 if p.tx_power.is_empty() && !self.last_tx_power.is_empty() {
                     p.tx_power = self.last_tx_power.clone();
+                }
+                if p.grid.trim().is_empty() {
+                    if let Some(found) = self.lookup_session_grid(&p.call) {
+                        p.grid = found.clone();
+                        self.set_toast(format!("Auto-filled Grid {found} from Band Activity"), false);
+                    }
                 }
                 self.modal = Some(Modal::LogPrompt(LogForm::from_prompt(p)));
             }
@@ -645,8 +655,43 @@ impl App {
         self.clamp_cursors();
     }
 
+    /// Look up the latest observed grid for `call` from live Band Activity / My Activity
+    /// (preferring CQ messages first, then any decode from that callsign, then session cache).
+    pub fn lookup_session_grid(&self, call: &str) -> Option<String> {
+        let target = normalize_call(call);
+        if target.is_empty() {
+            return None;
+        }
+        // 1. Prefer newest CQ decode in Band Activity with a grid
+        if let Some(g) = self
+            .band_activity
+            .iter()
+            .rev()
+            .find(|it| it.is_cq && it.tx_call.as_deref() == Some(target.as_str()) && it.grid.is_some())
+            .and_then(|it| it.grid.clone())
+        {
+            return Some(g);
+        }
+        // 2. Any newest decode from this callsign in Band Activity or My Activity carrying a grid
+        if let Some(g) = self
+            .band_activity
+            .iter()
+            .rev()
+            .chain(self.my_activity.iter().rev())
+            .find(|it| it.tx_call.as_deref() == Some(target.as_str()) && it.grid.is_some())
+            .and_then(|it| it.grid.clone())
+        {
+            return Some(g);
+        }
+        // 3. Fallback to session cache (even if user cleared Band Activity)
+        self.session_grids.get(&target).cloned()
+    }
+
     fn push_decode(&mut self, d: DecodePayload) {
         let item = self.build_decode_item(d);
+        if let (Some(ref call), Some(ref g)) = (&item.tx_call, &item.grid) {
+            self.session_grids.insert(call.clone(), g.clone());
+        }
         let relevant = self.is_relevant_to_me(&item);
         let for_new_cq = self.qualifies_for_new_cq(&item);
 
@@ -1433,5 +1478,31 @@ mod tests {
         assert_eq!(app.band_activity.len(), 2);
         assert_eq!(app.my_activity.len(), 1);
         assert!(app.my_activity[0].is_for_me);
+    }
+
+    #[test]
+    fn test_lookup_session_grid_from_band_activity() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(tx, None, vec![], None);
+        app.status.band = "20m".to_string();
+        app.status.mode = "FT8".to_string();
+
+        app.push_decode(DecodePayload {
+            is_new: true,
+            time: "045445".to_string(),
+            snr: -12,
+            dt: 0.1,
+            df: 1300,
+            mode: "~".to_string(),
+            message: "CQ JA1ABC PM95".to_string(),
+            raw: "045445 -12  0.1 1300 ~  CQ JA1ABC PM95".to_string(),
+            low_confidence: false,
+            off_air: false,
+        });
+        assert_eq!(app.lookup_session_grid("ja1abc").as_deref(), Some("PM95"));
+
+        // Even after clearing Band Activity, session cache retains the grid
+        app.band_activity.clear();
+        assert_eq!(app.lookup_session_grid("JA1ABC").as_deref(), Some("PM95"));
     }
 }
