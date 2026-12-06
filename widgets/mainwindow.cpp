@@ -2270,8 +2270,8 @@ void MainWindow::dataSink(qint64 frames)
   }
 
 // Get power, spectrum, and ihsym
-  dec_data.params.nfa=m_wideGraph->nStartFreq();
-  dec_data.params.nfb=m_wideGraph->Fmax();
+  dec_data.params.nfa=decodeFreqLow();
+  dec_data.params.nfb=decodeFreqHigh();
   if(m_mode=="FST4") {
     dec_data.params.nfa=ui->sbF_Low->value();
     dec_data.params.nfb=ui->sbF_High->value();
@@ -5429,11 +5429,11 @@ void MainWindow::decode()                                       //decode()
   dec_data.params.nrobust=0;
   dec_data.params.ndiskdat=0;
   if(m_diskData) dec_data.params.ndiskdat=1;
-  dec_data.params.nfa=m_wideGraph->nStartFreq();
+  dec_data.params.nfa=decodeFreqLow();
   dec_data.params.nfSplit=m_wideGraph->Fmin();  // Not used any more?
   if(dec_data.params.nfSplit==8) dec_data.params.nfSplit=1;
 
-  dec_data.params.nfb=m_wideGraph->Fmax();
+  dec_data.params.nfb=decodeFreqHigh();
   if(m_mode=="FT8" and SpecOp::HOUND==m_specOp and !ui->cbRxAll->isChecked() and
      !m_config.superFox()) dec_data.params.nfb=1000;
   if(m_mode=="FT8" and SpecOp::FOX == m_specOp ) dec_data.params.nfqso=200;
@@ -5563,12 +5563,12 @@ void MainWindow::decode()                                       //decode()
     qDebug() << "dec_data.params.lmultift8 is" << dec_data.params.lmultift8; //ft8md
     dec_data.params.ndiskdat=0;
     if(m_diskData) dec_data.params.ndiskdat=1;
-    dec_data.params.nfa=m_wideGraph->nStartFreq();
+    dec_data.params.nfa=decodeFreqLow();
     dec_data.params.nfSplit=m_wideGraph->Fmin();
     if(m_specOp==SpecOp::HOUND && !m_config.superFox() && !ui->cbRxAll->isChecked()) {
       dec_data.params.nfb=1000;
     } else {
-      dec_data.params.nfb=m_wideGraph->Fmax();
+      dec_data.params.nfb=decodeFreqHigh();
     }
     dec_data.params.ntol=50; // this value is not being used
     dec_data.params.ntrperiod=int(m_TRperiod);
@@ -11834,12 +11834,25 @@ void MainWindow::on_sbF_High_valueChanged(int n)
   chk_FST4_freq_range();
 }
 
+int MainWindow::decodeFreqLow() const
+{
+  if (m_decodeFreqLow >= 0) return std::min(4900, m_decodeFreqLow);
+  return m_wideGraph ? std::max(0, std::min(4900, m_wideGraph->nStartFreq())) : 100;
+}
+
+int MainWindow::decodeFreqHigh() const
+{
+  int const low = decodeFreqLow();
+  int const high = m_decodeFreqHigh > 0 ? m_decodeFreqHigh : 5000;
+  return std::max(low + 100, std::min(5000, high));
+}
+
 void MainWindow::chk_FST4_freq_range()
 {
   if(!m_bOK_to_chk) return;
-  if(ui->sbF_Low->value() < m_wideGraph->nStartFreq()) ui->sbF_Low->setValue(m_wideGraph->nStartFreq());
-  if(ui->sbF_High->value() > m_wideGraph->Fmax()) {
-    int n=m_wideGraph->Fmax()/100;
+  if(ui->sbF_Low->value() < decodeFreqLow()) ui->sbF_Low->setValue(decodeFreqLow());
+  if(ui->sbF_High->value() > decodeFreqHigh()) {
+    int n=decodeFreqHigh()/100;
     ui->sbF_High->setValue(100*n);
   }
   int maxDiff=2000;

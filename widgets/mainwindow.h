@@ -529,6 +529,8 @@ private:
   QScopedPointer<EqualizationToolsDialog> m_equalizationToolsDialog;
 
   QScopedPointer<WideGraph> m_wideGraph;
+  int m_decodeFreqLow {-1};   // < 0 means follow WideGraph start freq
+  int m_decodeFreqHigh {5000}; // decoupled from WideGraph pixel width
   QScopedPointer<EchoGraph> m_echoGraph;
   QScopedPointer<FastGraph> m_fastGraph;
   QScopedPointer<LogQSO> m_logDlg;
@@ -1037,6 +1039,8 @@ private:
   void rm_tb4(QString houndCall);
   void read_wav_file (QString const& fname);
   void decodeDone ();
+  int decodeFreqLow () const;
+  int decodeFreqHigh () const;
   bool subProcessFailed (QProcess *, int exit_code, QProcess::ExitStatus);
   void subProcessError (QProcess *, QProcess::ProcessError);
   void statusUpdate () const;
