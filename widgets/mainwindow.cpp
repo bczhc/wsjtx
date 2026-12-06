@@ -651,7 +651,10 @@ MainWindow::MainWindow(QDir const& temp_directory, bool multiple,
 
   // setup the log QSO dialog
   connect (m_logDlg.data (), &LogQSO::acceptQSO, this, &MainWindow::acceptQSO);
-  connect (m_logDlg.data (), &QDialog::finished, [this] (int) { statusUpdate (); });
+  connect (m_logDlg.data (), &QDialog::finished, [this] (int) {
+      m_pendingRemoteLog = false;
+      statusUpdate ();
+    });
   connect (this, &MainWindow::finished, m_logDlg.data (), &LogQSO::close);
 
   // hook up the log book
@@ -10633,10 +10636,12 @@ void MainWindow::on_logQSOButton_clicked()                 //Log QSO button
       default: break;
     }
 
-  m_logDlg->initLogQSO (m_hisCall, grid, m_mode, m_rptSent, m_rptRcvd,
+  bool const suppress_qt_popup = m_controlServer && m_controlServer->hasClients ();
+  bool const pending_log = m_logDlg->initLogQSO (m_hisCall, grid, m_mode, m_rptSent, m_rptRcvd,
                         m_dateTimeQSOOn, dateTimeQSOOff, m_freqNominal +
-                        ui->TxFreqSpinBox->value(), m_noSuffix, m_xSent, m_xRcvd);
-  if (m_controlServer)
+                        ui->TxFreqSpinBox->value(), m_noSuffix, m_xSent, m_xRcvd, suppress_qt_popup);
+  m_pendingRemoteLog = pending_log;
+  if (pending_log && m_controlServer)
     {
       QJsonObject obj;
       obj.insert (QStringLiteral ("type"), QStringLiteral ("log_prompt"));
@@ -10694,6 +10699,7 @@ void MainWindow::acceptQSO (QDateTime const& QSO_date_off, QString const& call, 
                                , tx_power, comments, name, QSO_date_on, operator_call, my_call, my_grid
                                , exchange_sent, exchange_rcvd, propmode, satellite, satmode, freqRx);
   m_messageClient->logged_ADIF (ADIF);
+  m_pendingRemoteLog = false;
   if (m_controlServer)
     {
       QJsonObject obj;
@@ -17601,7 +17607,7 @@ QJsonObject MainWindow::buildControlStatus () const
   obj.insert (QStringLiteral ("qso_progress"), static_cast<int> (m_QSOProgress));
   obj.insert (QStringLiteral ("decode_freq_low"), decodeFreqLow ());
   obj.insert (QStringLiteral ("decode_freq_high"), decodeFreqHigh ());
-  obj.insert (QStringLiteral ("log_prompt_open"), m_logDlg ? m_logDlg->isVisible () : false);
+  obj.insert (QStringLiteral ("log_prompt_open"), m_pendingRemoteLog || (m_logDlg ? m_logDlg->isVisible () : false));
 
   QJsonArray tx_msgs;
   if (ui)
@@ -17920,7 +17926,7 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
       auto const sub = cmd.value (QStringLiteral ("action")).toString (QStringLiteral ("accept"));
       if (sub == QStringLiteral ("accept"))
         {
-          if (!m_logDlg->isVisible ())
+          if (!m_pendingRemoteLog && !m_logDlg->isVisible ())
             {
               if (m_hisCall.trimmed ().isEmpty ())
                 {
@@ -17929,13 +17935,15 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
                 }
               on_logQSOButton_clicked ();
             }
-          if (m_logDlg->isVisible ())
+          if (m_pendingRemoteLog || m_logDlg->isVisible ())
             {
+              m_pendingRemoteLog = false;
               m_logDlg->accept ();
             }
         }
       else if (sub == QStringLiteral ("reject"))
         {
+          m_pendingRemoteLog = false;
           if (m_logDlg->isVisible ())
             {
               m_logDlg->reject ();

@@ -211,12 +211,13 @@ void LogQSO::storeSettings () const
   m_settings->endGroup ();
 }
 
-void LogQSO::initLogQSO(QString const& hisCall, QString const& hisGrid, QString mode,
+bool LogQSO::initLogQSO(QString const& hisCall, QString const& hisGrid, QString mode,
                         QString const& rptSent, QString const& rptRcvd,
                         QDateTime const& dateTimeOn, QDateTime const& dateTimeOff,
-                        Radio::Frequency dialFreq, bool noSuffix, QString xSent, QString xRcvd)
+                        Radio::Frequency dialFreq, bool noSuffix, QString xSent, QString xRcvd,
+                        bool suppressPopup)
 {
-  if(!isHidden()) return;
+  if(!isHidden()) return false;
 
   QPushButton* okBtn = ui->buttonBox->button(QDialogButtonBox::Ok);
   okBtn->setAutoDefault(true);
@@ -355,10 +356,15 @@ void LogQSO::initLogQSO(QString const& hisCall, QString const& hisGrid, QString 
     {
       // allow auto logging in Fox mode and contests
       accept();
+      return false;
     }
   else
     {
-      show();
+      if (!suppressPopup)
+        {
+          show();
+        }
+      return true;
     }
 }
 

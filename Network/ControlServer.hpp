@@ -21,6 +21,7 @@ public:
 
   bool start ();
   QString socketPath () const { return m_socketPath; }
+  bool hasClients () const { return !m_clients.isEmpty (); }
 
   void broadcast (QJsonObject const& msg);
   void recordAndBroadcast (QJsonObject const& msg);

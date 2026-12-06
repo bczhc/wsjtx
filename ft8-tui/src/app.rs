@@ -124,6 +124,7 @@ pub struct App {
     pub my_activity: Vec<ActivityItem>,
 
     pub active_pane: Pane,
+    pub last_right_pane: Pane,
     pub band_cursor: usize,
     pub band_follow: bool,
     pub band_scroll_offset: usize,
@@ -178,6 +179,7 @@ impl App {
             new_cq: Vec::new(),
             my_activity: Vec::new(),
             active_pane: Pane::BandActivity,
+            last_right_pane: Pane::NewCq,
             band_cursor: 0,
             band_follow: true,
             band_scroll_offset: 0,
@@ -746,15 +748,22 @@ impl App {
         }
     }
 
-    pub fn cycle_pane(&mut self, forward: bool) {
-        self.active_pane = match (self.active_pane, forward) {
-            (Pane::BandActivity, true) => Pane::NewCq,
-            (Pane::NewCq, true) => Pane::MyActivity,
-            (Pane::MyActivity, true) => Pane::BandActivity,
-            (Pane::BandActivity, false) => Pane::MyActivity,
-            (Pane::NewCq, false) => Pane::BandActivity,
-            (Pane::MyActivity, false) => Pane::NewCq,
+    pub fn focus_left(&mut self) {
+        self.active_pane = Pane::BandActivity;
+    }
+
+    pub fn focus_right(&mut self) {
+        self.active_pane = self.last_right_pane;
+    }
+
+    pub fn toggle_right_pane(&mut self) {
+        let next = match self.active_pane {
+            Pane::NewCq => Pane::MyActivity,
+            Pane::MyActivity => Pane::NewCq,
+            Pane::BandActivity => self.last_right_pane,
         };
+        self.active_pane = next;
+        self.last_right_pane = next;
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
@@ -994,7 +1003,7 @@ impl App {
                     self.band_follow = idx == len - 1;
                     if is_double {
                         self.last_click = None;
-                        self.reply_selected(false);
+                        self.reply_selected(true);
                     } else {
                         self.last_click = Some((Pane::BandActivity, idx, now));
                     }
@@ -1002,6 +1011,7 @@ impl App {
             }
         } else if contains(self.cq_list_area, col, row) {
             self.active_pane = Pane::NewCq;
+            self.last_right_pane = Pane::NewCq;
             let rel = (row - self.cq_list_area.y) as usize;
             let idx = self.cq_scroll_offset + rel;
             let len = self.new_cq.len();
@@ -1015,13 +1025,14 @@ impl App {
                 self.cq_follow = idx == 0;
                 if is_double {
                     self.last_click = None;
-                    self.reply_selected(false);
+                    self.reply_selected(true);
                 } else {
                     self.last_click = Some((Pane::NewCq, idx, now));
                 }
             }
         } else if contains(self.my_list_area, col, row) {
             self.active_pane = Pane::MyActivity;
+            self.last_right_pane = Pane::MyActivity;
             let rel = (row - self.my_list_area.y) as usize;
             let idx = self.my_scroll_offset + rel;
             let len = self.my_activity.len();
@@ -1035,7 +1046,7 @@ impl App {
                 self.my_follow = idx == len - 1;
                 if is_double {
                     self.last_click = None;
-                    self.reply_selected(false);
+                    self.reply_selected(true);
                 } else {
                     self.last_click = Some((Pane::MyActivity, idx, now));
                 }

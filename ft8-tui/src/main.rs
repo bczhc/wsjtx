@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::app::{App, Modal, Pane};
+use crate::app::{App, Modal};
 use crate::protocol::ClientCommand;
 
 #[derive(Parser, Debug)]
@@ -145,17 +145,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.modal = Some(Modal::Help),
 
-        // Pane switching: Tab cycles Band -> NewCQ -> MyActivity
-        KeyCode::Tab => app.cycle_pane(true),
-        KeyCode::BackTab => app.cycle_pane(false),
-        KeyCode::Left | KeyCode::Char('h') => app.active_pane = Pane::BandActivity,
-        KeyCode::Right | KeyCode::Char('l') => {
-            app.active_pane = match app.active_pane {
-                Pane::BandActivity => Pane::NewCq,
-                Pane::NewCq => Pane::MyActivity,
-                Pane::MyActivity => Pane::NewCq,
-            };
-        }
+        // Pane switching: h/l for Left<->Right, Tab only for Right Top<->Bottom
+        KeyCode::Left | KeyCode::Char('h') => app.focus_left(),
+        KeyCode::Right | KeyCode::Char('l') => app.focus_right(),
+        KeyCode::Tab | KeyCode::BackTab => app.toggle_right_pane(),
 
         // Cursor navigation
         KeyCode::Down | KeyCode::Char('j') => app.move_cursor(1),
@@ -165,12 +158,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Home | KeyCode::Char('g') => app.jump_top(),
         KeyCode::End | KeyCode::Char('G') => app.jump_bottom(),
 
-        // Reply to selected decode
-        KeyCode::Enter => {
-            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-            app.reply_selected(shift);
-        }
-        KeyCode::Char('r') => app.reply_selected(true),
+        // Reply to selected decode (Enter = shift reply / force Tx DF to target; R = normal reply)
+        KeyCode::Enter => app.reply_selected(true),
+        KeyCode::Char('R') => app.reply_selected(false),
 
         // Halt TX
         KeyCode::Char(' ') | KeyCode::Esc => {
@@ -323,8 +313,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             mut selected,
             mut freq_input,
         } => match key.code {
-            KeyCode::Esc => app.modal = None,
-            KeyCode::Char('q') if freq_input.is_empty() => app.modal = None,
+            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => app.modal = None,
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 freq_input.clear();
                 app.modal = Some(Modal::BandPicker {
@@ -377,7 +366,6 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                 if ch.is_ascii_digit()
                     || matches!(ch, '.' | 'm' | 'M' | 'k' | 'K' | 'h' | 'H' | 'z' | 'Z') =>
             {
-                // Avoid hijacking single 'k' navigation when freq_input is empty
                 if ch == 'k' && freq_input.is_empty() {
                     selected = selected.saturating_sub(1);
                 } else {
@@ -416,7 +404,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                 app.set_toast(format!("Logging QSO with {}...", p.call), false);
                 app.modal = None;
             }
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 app.send(ClientCommand::LogQso {
                     action: "reject".to_string(),
                 });
@@ -425,6 +413,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             _ => {}
         },
         Modal::EditTx { slot, mut input } => match key.code {
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => app.modal = None,
             KeyCode::Esc => app.modal = None,
             KeyCode::Enter => {
                 app.send(ClientCommand::SetTxText {
@@ -445,6 +434,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             _ => {}
         },
         Modal::AddAdif { mut input } => match key.code {
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => app.modal = None,
             KeyCode::Esc => app.modal = None,
             KeyCode::Enter => {
                 app.add_extra_adif(&input);
@@ -461,6 +451,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             _ => {}
         },
         Modal::Search { mut input } => match key.code {
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => app.modal = None,
             KeyCode::Esc => app.modal = None,
             KeyCode::Enter => {
                 app.search_query = input.trim().to_string();
@@ -483,7 +474,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             _ => {}
         },
         Modal::Help => match key.code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
+            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Esc => {
                 app.modal = None;
             }
             _ => {}

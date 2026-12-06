@@ -868,13 +868,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!(" {} ", toast.text), style),
             Span::raw("  "),
             Span::styled(
-                "[Tab]Pane [Enter]Reply [Space]Halt [b]Band/Freq [A]AddADIF [x/X]Clear [?]Help",
+                "[h/l]L/R [Tab]Right↕ [Enter]Reply [Space]Halt [b]Freq [A]ADIF [x/X]Clr [?]Help",
                 Style::default().fg(Color::DarkGray),
             ),
         ])
     } else {
         Line::from(Span::styled(
-            " [Tab/h/l]Pane [j/k]Move [Enter]Reply [Space]Halt [c]CQ [e]Tx [t]Even/Odd [f]Hold [a]AutoDF [b]Band/Freq [A]AddADIF [x]ClrPane [X]ClrAll [w]Log [?]Help",
+            " [h/l]L/R [Tab]Right↕ [j/k]Move [Enter]Reply [Space]Halt [c]CQ [e]Tx [t]Even/Odd [f]Hold [a]AutoDF [b]Band/Freq [A]AddADIF [x]ClrPane [X]ClrAll [w]Log [?]Help",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -894,7 +894,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             let outer = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Band / Manual Frequency (Type freq or ↑↓ pick, Enter=QSY) ");
+                .title(" Band / Manual Freq (Enter=QSY, q=Close) ");
             let inner = outer.inner(area);
             f.render_widget(outer, area);
 
@@ -999,7 +999,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 Line::from(format!("  Sent: {}    Rcvd: {}", p.rpt_sent, p.rpt_rcvd)),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  [Enter / y] Log QSO      [Esc / n] Cancel",
+                    "  [Enter / y] Log QSO      [q / n] Cancel",
                     Style::default()
                         .fg(Color::LightGreen)
                         .add_modifier(Modifier::BOLD),
@@ -1027,7 +1027,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 ]),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  [Enter] Save    [Esc] Cancel",
+                    "  [Enter] Save    [Ctrl+Q / Esc] Cancel",
                     Style::default().fg(Color::DarkGray),
                 )),
             ];
@@ -1068,7 +1068,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             ]));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "  [Enter] Load extra ADIF file (supports ~/)    [Esc] Cancel",
+                "  [Enter] Load extra ADIF file (supports ~/)    [Ctrl+Q / Esc] Cancel",
                 Style::default().fg(Color::DarkGray),
             )));
 
@@ -1099,7 +1099,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 ]),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  [Enter] Apply (empty clears)    [Esc] Cancel",
+                    "  [Enter] Apply (empty clears)    [Ctrl+Q / Esc] Cancel",
                     Style::default().fg(Color::DarkGray),
                 )),
             ];
@@ -1110,49 +1110,43 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             f.render_widget(Paragraph::new(lines).block(block), area);
         }
         Modal::Help => {
-            let area = centered_rect(72, 82, f.area());
+            let area = centered_rect(76, 86, f.area());
             f.render_widget(Clear, area);
             let help_lines = vec![
                 Line::from(Span::styled(
-                    " Navigation & Panes",
+                    " Navigation",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Tab / Shift+Tab       Cycle Band Activity -> New CQ -> My Activity"),
-                Line::from("  h / l / ← / →         Jump Left (Band) / Right (New CQ / My Activity)"),
-                Line::from("  j / k / ↑ / ↓         Move cursor (auto-pauses scroll when up)"),
-                Line::from("  PgUp / PgDn / g / G   Page scroll / Top / Bottom (resume follow)"),
-                Line::from("  Mouse Click / DblClk  Select row / Double-click to Reply immediately"),
-                Line::from(""),
+                Line::from("  h / l (← / →)         Switch Left (Band) <-> Right pane"),
+                Line::from("  Tab                   Toggle Right Top (New CQ) <-> Right Bottom (My Activity)"),
+                Line::from("  j / k / PgUp / PgDn   Move cursor   |   g / G : Top / Bottom"),
+                Line::from("  Click / Double-Click  Select row    |   Double-click to Reply"),
                 Line::from(Span::styled(
-                    " QSO & Transmit Controls",
+                    " QSO & Transmit",
                     Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Enter                 Reply (moves Rx DF; keeps Tx DF if Hold is ON)"),
-                Line::from("  Shift+Enter / r       Reply with Shift (keeps Rx DF; forces Tx DF to target)"),
-                Line::from("  Space / Esc           Halt TX immediately"),
-                Line::from("  e                     Toggle Enable TX"),
-                Line::from("  c                     Call CQ (select Tx6 & Enable TX)"),
-                Line::from("  1..6 / Shift+1..6     Select Tx1..Tx6 (Shift = switch immediately)"),
-                Line::from("  E / C                 Edit Tx5 (Free Text) / Edit Tx6 (CQ Text)"),
-                Line::from("  t / f                 Toggle Tx Even/Odd  /  Toggle Hold Tx Freq"),
-                Line::from("  a                     Auto-pick cleanest TX DF from recent activity"),
-                Line::from("  [ / ]  ({ / })        Nudge TX DF by ±50 Hz (±10 Hz)"),
-                Line::from("  b                     Band Picker & Manual Frequency entry (MHz/kHz/Hz)"),
-                Line::from("  u / w (or L)          Toggle Tune  /  Log current QSO"),
-                Line::from(""),
+                Line::from("  Enter                 Reply & force TX DF to target (keeps Rx DF)"),
+                Line::from("  R                     Reply keeping TX DF if Hold TX Freq is ON"),
+                Line::from("  Space / Esc           Halt TX immediately   |   e : Toggle Enable TX"),
+                Line::from("  c                     Call CQ (Tx6)         |   t : Even/Odd   |  f : Hold TX"),
+                Line::from("  1..6 / Shift+1..6     Select Tx1..Tx6       |   E / C : Edit Tx5 / Tx6"),
+                Line::from("  a                     Auto clear TX DF      |   [ / ] (±50Hz)  { / } (±10Hz)"),
+                Line::from("  b                     Band Picker & Manual Frequency   |   u : Tune"),
+                Line::from("  w / L                 Log current QSO (no Qt popup while TUI connected)"),
                 Line::from(Span::styled(
-                    " Logs, Filters & Clearing",
+                    " Clear, Logs & Filters",
                     Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
                 )),
+                Line::from("  x                     Clear ONLY the currently focused pane"),
+                Line::from("  X                     Clear ALL panes (Band + New CQ + My Activity)"),
                 Line::from("  A                     Add extra ADIF log file (updates B4 & New CQ)"),
-                Line::from("  x / X                 Clear focused pane only  /  Clear ALL panes"),
-                Line::from("  Q / B / /             CQ-Only / Hide B4 (same band+mode) / Search"),
-                Line::from("  ? / q / Ctrl+C        Toggle Help / Quit TUI (keeps WSJT-X running)"),
+                Line::from("  Q / B / /             CQ-Only  |  Hide B4 (same band+mode)  |  Search"),
+                Line::from("  q                     Close popup (or Quit TUI when no popup is open)"),
             ];
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" FT8-TUI Help (Esc / ? to close) ");
+                .title(" FT8-TUI Help (q / ? to close) ");
             f.render_widget(
                 Paragraph::new(help_lines)
                     .block(block)

@@ -27,10 +27,10 @@ class LogQSO : public QDialog
 public:
   explicit LogQSO(QString const& programTitle, QSettings *, Configuration const *, LogBook *, QWidget *parent = 0);
   ~LogQSO();
-  void initLogQSO(QString const& hisCall, QString const& hisGrid, QString mode,
+  bool initLogQSO(QString const& hisCall, QString const& hisGrid, QString mode,
                   QString const& rptSent, QString const& rptRcvd, QDateTime const& dateTimeOn,
                   QDateTime const& dateTimeOff, Radio::Frequency dialFreq, 
-                  bool noSuffix, QString xSent, QString xRcvd);
+                  bool noSuffix, QString xSent, QString xRcvd, bool suppressPopup = false);
 
 public slots:
   void accept();
