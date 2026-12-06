@@ -219,11 +219,25 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Right | KeyCode::Char('l') => app.focus_right(),
         KeyCode::Tab | KeyCode::BackTab => app.toggle_right_pane(),
 
-        // Cursor navigation
+        // Cursor navigation (including Vim Ctrl+U / Ctrl+D half-page scroll)
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let step = app.half_page_size();
+            app.move_cursor(-step);
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let step = app.half_page_size();
+            app.move_cursor(step);
+        }
         KeyCode::Down | KeyCode::Char('j') => app.move_cursor(1),
         KeyCode::Up | KeyCode::Char('k') => app.move_cursor(-1),
-        KeyCode::PageDown => app.move_cursor(12),
-        KeyCode::PageUp => app.move_cursor(-12),
+        KeyCode::PageDown => {
+            let step = app.half_page_size() * 2;
+            app.move_cursor(step);
+        }
+        KeyCode::PageUp => {
+            let step = app.half_page_size() * 2;
+            app.move_cursor(-step);
+        }
         KeyCode::Home | KeyCode::Char('g') => app.jump_top(),
         KeyCode::End | KeyCode::Char('G') => app.jump_bottom(),
 

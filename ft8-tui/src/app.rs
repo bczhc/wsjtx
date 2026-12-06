@@ -872,6 +872,15 @@ impl App {
         self.last_right_pane = next;
     }
 
+    pub fn half_page_size(&self) -> isize {
+        let h = match self.active_pane {
+            Pane::BandActivity => self.band_list_area.height,
+            Pane::NewCq => self.cq_list_area.height,
+            Pane::MyActivity => self.my_list_area.height,
+        };
+        (h / 2).max(1) as isize
+    }
+
     pub fn move_cursor(&mut self, delta: isize) {
         match self.active_pane {
             Pane::BandActivity => {

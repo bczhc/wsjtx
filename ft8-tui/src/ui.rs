@@ -1270,7 +1270,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 Line::from("  h / l (← / →)         Switch Left (Band) <-> Right pane"),
                 Line::from("  Tab                   Toggle Right Top (New CQ) <-> Right Bottom (My Activity)"),
                 Line::from("  < / >  (- / +)  0     Resize Left/Right  |  Resize Right Top/Bottom  |  Reset (or drag border)"),
-                Line::from("  j / k / PgUp / PgDn   Move cursor   |   g / G : Top / Bottom"),
+                Line::from("  j / k / Ctrl+U / Ctrl+D   Move / Half-page scroll   |   g / G : Top / Bottom"),
                 Line::from("  Click / Double-Click  Select row    |   Double-click to Reply"),
                 Line::from(Span::styled(
                     " QSO & Transmit",
