@@ -97,8 +97,9 @@ pub struct LogForm {
     pub freq: u64,
     pub rpt_sent: String,
     pub rpt_rcvd: String,
+    pub tx_power: String,
     pub comments: String,
-    /// 0=Call, 1=Grid, 2=Sent, 3=Rcvd, 4=Comments
+    /// 0=Call, 1=Grid, 2=Sent, 3=Rcvd, 4=Pwr, 5=Comments
     pub field: usize,
 }
 
@@ -111,6 +112,7 @@ impl LogForm {
             freq: p.freq,
             rpt_sent: p.rpt_sent,
             rpt_rcvd: p.rpt_rcvd,
+            tx_power: p.tx_power,
             comments: String::new(),
             field: 1, // focus Grid by default since that's most often edited/cleared
         }
@@ -122,6 +124,7 @@ impl LogForm {
             1 => &mut self.grid,
             2 => &mut self.rpt_sent,
             3 => &mut self.rpt_rcvd,
+            4 => &mut self.tx_power,
             _ => &mut self.comments,
         }
     }
@@ -734,6 +737,40 @@ impl App {
         }
     }
 
+    fn matches_search(item: &ActivityItem, q: &str) -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        if item.message.to_ascii_lowercase().contains(q) {
+            return true;
+        }
+        if item
+            .tx_call
+            .as_deref()
+            .map(|c| c.to_ascii_lowercase().contains(q))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if item
+            .grid
+            .as_deref()
+            .map(|g| g.to_ascii_lowercase().contains(q))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if item
+            .country
+            .as_deref()
+            .map(|c| c.to_ascii_lowercase().contains(q))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        false
+    }
+
     pub fn filtered_band_indices(&self) -> Vec<usize> {
         let q = self.search_query.trim().to_ascii_lowercase();
         self.band_activity
@@ -746,19 +783,28 @@ impl App {
                 if self.hide_b4 && item.b4_band_mode && !item.is_for_me {
                     return false;
                 }
-                if !q.is_empty() {
-                    let msg_match = item.message.to_ascii_lowercase().contains(&q);
-                    let cty_match = item
-                        .country
-                        .as_deref()
-                        .map(|c| c.to_ascii_lowercase().contains(&q))
-                        .unwrap_or(false);
-                    if !msg_match && !cty_match {
-                        return false;
-                    }
-                }
-                true
+                Self::matches_search(item, &q)
             })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn filtered_new_cq_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        self.new_cq
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| Self::matches_search(item, &q))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn filtered_my_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        self.my_activity
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| Self::matches_search(item, &q))
             .map(|(idx, _)| idx)
             .collect()
     }
@@ -771,7 +817,7 @@ impl App {
             self.band_cursor = blen - 1;
         }
 
-        let clen = self.new_cq.len();
+        let clen = self.filtered_new_cq_indices().len();
         if clen == 0 {
             self.cq_cursor = 0;
         } else if self.cq_follow {
@@ -780,7 +826,7 @@ impl App {
             self.cq_cursor = clen - 1;
         }
 
-        let mlen = self.my_activity.len();
+        let mlen = self.filtered_my_indices().len();
         if mlen == 0 {
             self.my_cursor = 0;
         } else if self.my_follow || self.my_cursor >= mlen {
@@ -818,7 +864,7 @@ impl App {
                 self.band_follow = next == len - 1;
             }
             Pane::NewCq => {
-                let len = self.new_cq.len();
+                let len = self.filtered_new_cq_indices().len();
                 if len == 0 {
                     return;
                 }
@@ -828,7 +874,7 @@ impl App {
                 self.cq_follow = next == 0;
             }
             Pane::MyActivity => {
-                let len = self.my_activity.len();
+                let len = self.filtered_my_indices().len();
                 if len == 0 {
                     return;
                 }
@@ -864,12 +910,12 @@ impl App {
                 self.band_follow = true;
             }
             Pane::NewCq => {
-                let len = self.new_cq.len();
+                let len = self.filtered_new_cq_indices().len();
                 self.cq_cursor = len.saturating_sub(1);
                 self.cq_follow = self.cq_cursor == 0;
             }
             Pane::MyActivity => {
-                let len = self.my_activity.len();
+                let len = self.filtered_my_indices().len();
                 self.my_cursor = len.saturating_sub(1);
                 self.my_follow = true;
             }
@@ -922,8 +968,16 @@ impl App {
                 let real_idx = *indices.get(self.band_cursor)?;
                 self.band_activity.get(real_idx)
             }
-            Pane::NewCq => self.new_cq.get(self.cq_cursor),
-            Pane::MyActivity => self.my_activity.get(self.my_cursor),
+            Pane::NewCq => {
+                let indices = self.filtered_new_cq_indices();
+                let real_idx = *indices.get(self.cq_cursor)?;
+                self.new_cq.get(real_idx)
+            }
+            Pane::MyActivity => {
+                let indices = self.filtered_my_indices();
+                let real_idx = *indices.get(self.my_cursor)?;
+                self.my_activity.get(real_idx)
+            }
         }
     }
 
@@ -1054,7 +1108,7 @@ impl App {
             self.last_right_pane = Pane::NewCq;
             let rel = (row - self.cq_list_area.y) as usize;
             let idx = self.cq_scroll_offset + rel;
-            let len = self.new_cq.len();
+            let len = self.filtered_new_cq_indices().len();
             if idx < len {
                 let is_double = self.last_click.map_or(false, |(p, i, t)| {
                     p == Pane::NewCq
@@ -1075,7 +1129,7 @@ impl App {
             self.last_right_pane = Pane::MyActivity;
             let rel = (row - self.my_list_area.y) as usize;
             let idx = self.my_scroll_offset + rel;
-            let len = self.my_activity.len();
+            let len = self.filtered_my_indices().len();
             if idx < len {
                 let is_double = self.last_click.map_or(false, |(p, i, t)| {
                     p == Pane::MyActivity

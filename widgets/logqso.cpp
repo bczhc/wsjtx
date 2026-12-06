@@ -368,14 +368,25 @@ bool LogQSO::initLogQSO(QString const& hisCall, QString const& hisGrid, QString 
     }
 }
 
+QString LogQSO::txPower() const
+{
+  return ui->txPower->text ().isEmpty () ? m_txPower : ui->txPower->text ();
+}
+
 void LogQSO::applyOverrides(QString const* call, QString const* grid,
                             QString const* rptSent, QString const* rptRcvd,
-                            QString const* comments)
+                            QString const* txPower, QString const* comments)
 {
   if (call) ui->call->setText (call->trimmed ().toUpper ());
   if (grid) ui->grid->setText (grid->trimmed ().toUpper ());
   if (rptSent) ui->sent->setText (rptSent->trimmed ());
   if (rptRcvd) ui->rcvd->setText (rptRcvd->trimmed ());
+  if (txPower)
+    {
+      auto const pwr = txPower->trimmed ();
+      ui->txPower->setText (pwr);
+      m_txPower = pwr;
+    }
   if (comments)
     {
       ui->comments->setCurrentIndex (0);

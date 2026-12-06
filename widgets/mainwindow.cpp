@@ -10671,6 +10671,7 @@ void MainWindow::on_logQSOButton_clicked()                 //Log QSO button
       obj.insert (QStringLiteral ("freq"), static_cast<qint64> (m_freqNominal + ui->TxFreqSpinBox->value ()));
       obj.insert (QStringLiteral ("rpt_sent"), m_rptSent);
       obj.insert (QStringLiteral ("rpt_rcvd"), m_rptRcvd);
+      obj.insert (QStringLiteral ("tx_power"), m_logDlg ? m_logDlg->txPower () : QString {});
       m_controlServer->broadcast (obj);
       statusUpdate ();
     }
@@ -17628,6 +17629,7 @@ QJsonObject MainWindow::buildControlStatus () const
   obj.insert (QStringLiteral ("decode_freq_low"), decodeFreqLow ());
   obj.insert (QStringLiteral ("decode_freq_high"), decodeFreqHigh ());
   obj.insert (QStringLiteral ("log_prompt_open"), m_pendingRemoteLog || (m_logDlg ? m_logDlg->isVisible () : false));
+  obj.insert (QStringLiteral ("tx_power"), m_logDlg ? m_logDlg->txPower () : QString {});
 
   QJsonArray tx_msgs;
   if (ui)
@@ -17957,11 +17959,12 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
             }
           if (m_pendingRemoteLog || m_logDlg->isVisible ())
             {
-              QString call_val, grid_val, sent_val, rcvd_val, comments_val;
+              QString call_val, grid_val, sent_val, rcvd_val, pwr_val, comments_val;
               QString const* p_call = nullptr;
               QString const* p_grid = nullptr;
               QString const* p_sent = nullptr;
               QString const* p_rcvd = nullptr;
+              QString const* p_pwr = nullptr;
               QString const* p_comments = nullptr;
               if (cmd.contains (QStringLiteral ("call"))) {
                 call_val = cmd.value (QStringLiteral ("call")).toString ();
@@ -17979,11 +17982,15 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
                 rcvd_val = cmd.value (QStringLiteral ("rpt_rcvd")).toString ();
                 p_rcvd = &rcvd_val;
               }
+              if (cmd.contains (QStringLiteral ("tx_power"))) {
+                pwr_val = cmd.value (QStringLiteral ("tx_power")).toString ();
+                p_pwr = &pwr_val;
+              }
               if (cmd.contains (QStringLiteral ("comments"))) {
                 comments_val = cmd.value (QStringLiteral ("comments")).toString ();
                 p_comments = &comments_val;
               }
-              m_logDlg->applyOverrides (p_call, p_grid, p_sent, p_rcvd, p_comments);
+              m_logDlg->applyOverrides (p_call, p_grid, p_sent, p_rcvd, p_pwr, p_comments);
               m_pendingRemoteLog = false;
               m_logDlg->accept ();
             }

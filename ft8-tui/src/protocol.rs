@@ -74,6 +74,8 @@ pub struct StatusPayload {
     pub decode_freq_high: i32,
     #[serde(default)]
     pub log_prompt_open: bool,
+    #[serde(default)]
+    pub tx_power: String,
 }
 
 fn default_tr_period() -> u32 {
@@ -140,6 +142,8 @@ pub struct LogPromptPayload {
     pub rpt_sent: String,
     #[serde(default)]
     pub rpt_rcvd: String,
+    #[serde(default)]
+    pub tx_power: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +162,8 @@ pub struct QsoLoggedPayload {
     pub rpt_sent: String,
     #[serde(default)]
     pub rpt_rcvd: String,
+    #[serde(default)]
+    pub tx_power: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,6 +255,8 @@ pub enum ClientCommand {
         rpt_sent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rpt_rcvd: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tx_power: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         comments: Option<String>,
     },

@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::app::{App, LogForm, Modal, Pane};
+use crate::app::{App, LogForm, Modal};
 use crate::protocol::ClientCommand;
 
 #[derive(Parser, Debug)]
@@ -131,8 +131,13 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, args: Ar
 }
 
 fn is_ctrl_slash(key: &KeyEvent) -> bool {
+    // On Unix terminals, Ctrl+/ sends ASCII 0x1F, which crossterm decodes as Ctrl+7
+    // (while Kitty/modern protocols decode it as Ctrl+/ and some terminals send Ctrl+_).
     key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('/') | KeyCode::Char('_'))
+        && matches!(
+            key.code,
+            KeyCode::Char('/') | KeyCode::Char('_') | KeyCode::Char('7')
+        )
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
@@ -300,6 +305,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                         freq: app.status.dial_freq + app.status.tx_df as u64,
                         rpt_sent: app.status.report.clone(),
                         rpt_rcvd: String::new(),
+                        tx_power: app.status.tx_power.clone(),
                     },
                 )));
             }
@@ -340,7 +346,6 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             );
         }
         KeyCode::Char('/') => {
-            app.active_pane = Pane::BandActivity;
             app.search_focused = true;
         }
         _ => {}
@@ -446,11 +451,11 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
         },
         Modal::LogPrompt(mut form) => match key.code {
             KeyCode::Tab | KeyCode::Down => {
-                form.field = (form.field + 1) % 5;
+                form.field = (form.field + 1) % 6;
                 app.modal = Some(Modal::LogPrompt(form));
             }
             KeyCode::BackTab | KeyCode::Up => {
-                form.field = (form.field + 4) % 5;
+                form.field = (form.field + 5) % 6;
                 app.modal = Some(Modal::LogPrompt(form));
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -464,6 +469,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                     grid: None,
                     rpt_sent: None,
                     rpt_rcvd: None,
+                    tx_power: None,
                     comments: None,
                 });
                 app.modal = None;
@@ -475,6 +481,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                     grid: None,
                     rpt_sent: None,
                     rpt_rcvd: None,
+                    tx_power: None,
                     comments: None,
                 });
                 app.modal = None;
@@ -484,6 +491,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                 let grid = form.grid.trim().to_ascii_uppercase();
                 let sent = form.rpt_sent.trim().to_string();
                 let rcvd = form.rpt_rcvd.trim().to_string();
+                let pwr = form.tx_power.trim().to_string();
                 let comments = form.comments.trim().to_string();
                 app.send(ClientCommand::LogQso {
                     action: "accept".to_string(),
@@ -491,6 +499,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                     grid: Some(grid),
                     rpt_sent: Some(sent),
                     rpt_rcvd: Some(rcvd),
+                    tx_power: Some(pwr),
                     comments: Some(comments),
                 });
                 app.set_toast(format!("Logging QSO with {call}..."), false);
