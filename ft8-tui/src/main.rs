@@ -1,0 +1,398 @@
+mod app;
+mod client;
+mod logbook;
+mod protocol;
+mod ui;
+
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Parser;
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use futures::StreamExt;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use tokio::sync::mpsc;
+
+use crate::app::{App, Modal, Pane};
+use crate::protocol::ClientCommand;
+
+#[derive(Parser, Debug)]
+#[command(name = "ft8-tui", about = "Minimal keyboard-first FT8 TUI for WSJT-X")]
+struct Args {
+    /// Path to WSJT-X ControlServer Unix domain socket
+    #[arg(short, long, env = "WSJTX_CTL_SOCKET", default_value = "/tmp/wsjtx-ctl.sock")]
+    socket: PathBuf,
+
+    /// Optional explicit path to wsjtx_log.adi
+    #[arg(long)]
+    log_path: Option<PathBuf>,
+
+    /// Optional explicit path to cty.dat
+    #[arg(long)]
+    cty_path: Option<PathBuf>,
+}
+
+fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let terminal = Terminal::new(backend)?;
+    Ok(terminal)
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let orig_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        orig_hook(info);
+    }));
+
+    let mut terminal = setup_terminal()?;
+    let res = run_app(&mut terminal, args).await;
+    restore_terminal();
+    res
+}
+
+async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, args: Args) -> Result<()> {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+    client::spawn_client(args.socket, event_tx, cmd_rx);
+
+    let mut app = App::new(cmd_tx, args.log_path, args.cty_path);
+    let mut term_events = EventStream::new();
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(120));
+
+    loop {
+        terminal.draw(|f| ui::draw(f, &mut app))?;
+
+        if app.should_quit {
+            break;
+        }
+
+        tokio::select! {
+            _ = tick_interval.tick() => {
+                app.tick();
+            }
+            Some(client_ev) = event_rx.recv() => {
+                app.handle_client_event(client_ev);
+            }
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                        handle_key(&mut app, key);
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                app.handle_mouse_click(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::ScrollUp => {
+                                app.handle_mouse_scroll(mouse.column, mouse.row, -3);
+                            }
+                            MouseEventKind::ScrollDown => {
+                                app.handle_mouse_scroll(mouse.column, mouse.row, 3);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_key(app: &mut App, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.should_quit = true;
+        return;
+    }
+
+    if let Some(modal) = app.modal.clone() {
+        handle_modal_key(app, modal, key);
+        return;
+    }
+
+    match key.code {
+        KeyCode::Char('q') => app.should_quit = true,
+        KeyCode::Char('?') => app.modal = Some(Modal::Help),
+
+        // Pane switching
+        KeyCode::Tab | KeyCode::BackTab => {
+            app.active_pane = match app.active_pane {
+                Pane::BandActivity => Pane::MyActivity,
+                Pane::MyActivity => Pane::BandActivity,
+            };
+        }
+        KeyCode::Left | KeyCode::Char('h') => app.active_pane = Pane::BandActivity,
+        KeyCode::Right | KeyCode::Char('l') => app.active_pane = Pane::MyActivity,
+
+        // Cursor navigation
+        KeyCode::Down | KeyCode::Char('j') => app.move_cursor(1),
+        KeyCode::Up | KeyCode::Char('k') => app.move_cursor(-1),
+        KeyCode::PageDown => app.move_cursor(12),
+        KeyCode::PageUp => app.move_cursor(-12),
+        KeyCode::Home | KeyCode::Char('g') => app.jump_top(),
+        KeyCode::End | KeyCode::Char('G') => app.jump_bottom(),
+
+        // Reply to selected decode
+        KeyCode::Enter => {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            app.reply_selected(shift);
+        }
+        KeyCode::Char('r') => app.reply_selected(true),
+
+        // Halt TX
+        KeyCode::Char(' ') | KeyCode::Esc => {
+            app.send(ClientCommand::HaltTx { auto_only: false });
+            app.set_toast("Halt TX", false);
+        }
+
+        // Toggle Enable TX
+        KeyCode::Char('e') => {
+            let next = !app.status.tx_enabled;
+            app.send(ClientCommand::EnableTx { enabled: next });
+            app.set_toast(if next { "Enable TX: ON" } else { "Enable TX: OFF" }, false);
+        }
+
+        // Call CQ
+        KeyCode::Char('c') => {
+            app.send(ClientCommand::CallCq {
+                enable_tx: true,
+                text: None,
+            });
+            app.set_toast("Calling CQ (Tx6)", false);
+        }
+
+        // Toggle Even/Odd
+        KeyCode::Char('t') => {
+            let next = !app.status.tx_even;
+            app.send(ClientCommand::SetTxEven { even: next });
+            app.set_toast(
+                if next { "TX Slot: EVEN" } else { "TX Slot: ODD" },
+                false,
+            );
+        }
+
+        // Toggle Hold Tx Freq
+        KeyCode::Char('f') => {
+            let next = !app.status.hold_tx_freq;
+            app.send(ClientCommand::SetHoldTx { hold: next });
+            app.set_toast(
+                if next { "Hold TX Freq: ON" } else { "Hold TX Freq: OFF" },
+                false,
+            );
+        }
+
+        // Auto-clear TX DF & manual nudge
+        KeyCode::Char('a') => app.auto_clear_tx_df(),
+        KeyCode::Char('[') => app.nudge_tx_df(-50),
+        KeyCode::Char(']') => app.nudge_tx_df(50),
+        KeyCode::Char('{') => app.nudge_tx_df(-10),
+        KeyCode::Char('}') => app.nudge_tx_df(10),
+
+        // Tx1..Tx6 select (number keys = next, shifted symbols = now)
+        KeyCode::Char('1') => select_tx(app, 1, false),
+        KeyCode::Char('2') => select_tx(app, 2, false),
+        KeyCode::Char('3') => select_tx(app, 3, false),
+        KeyCode::Char('4') => select_tx(app, 4, false),
+        KeyCode::Char('5') => select_tx(app, 5, false),
+        KeyCode::Char('6') => select_tx(app, 6, false),
+        KeyCode::Char('!') => select_tx(app, 1, true),
+        KeyCode::Char('@') => select_tx(app, 2, true),
+        KeyCode::Char('#') => select_tx(app, 3, true),
+        KeyCode::Char('$') => select_tx(app, 4, true),
+        KeyCode::Char('%') => select_tx(app, 5, true),
+        KeyCode::Char('^') => select_tx(app, 6, true),
+
+        // Edit Tx5 / Tx6
+        KeyCode::Char('E') => app.open_edit_tx(5),
+        KeyCode::Char('C') => app.open_edit_tx(6),
+
+        // Band picker, Log QSO, Tune, Clear
+        KeyCode::Char('b') => app.open_band_picker(),
+        KeyCode::Char('L') | KeyCode::Char('w') => {
+            if app.status.dx_call.is_empty() && !app.status.log_prompt_open {
+                app.set_toast("No active DX call to log", true);
+            } else {
+                app.modal = Some(Modal::LogPrompt(crate::protocol::LogPromptPayload {
+                    call: app.status.dx_call.clone(),
+                    grid: app.status.dx_grid.clone(),
+                    mode: app.status.mode.clone(),
+                    freq: app.status.dial_freq + app.status.tx_df as u64,
+                    rpt_sent: app.status.report.clone(),
+                    rpt_rcvd: String::new(),
+                }));
+            }
+        }
+        KeyCode::Char('u') => {
+            let next = !app.status.tuning;
+            app.send(ClientCommand::Tune { enabled: next });
+            app.set_toast(if next { "Tune: ON" } else { "Tune: OFF" }, false);
+        }
+        KeyCode::Char('x') => {
+            app.send(ClientCommand::Clear { window: 2 });
+            app.band_activity.clear();
+            app.my_activity.clear();
+            app.band_cursor = 0;
+            app.my_cursor = 0;
+            app.band_follow = true;
+            app.my_follow = true;
+            app.set_toast("Cleared activity windows", false);
+        }
+
+        // Filters
+        KeyCode::Char('Q') => {
+            app.cq_only = !app.cq_only;
+            app.clamp_cursors();
+            app.set_toast(
+                if app.cq_only {
+                    "Filter: CQ Only"
+                } else {
+                    "Filter: All Decodes"
+                },
+                false,
+            );
+        }
+        KeyCode::Char('B') => {
+            app.hide_b4 = !app.hide_b4;
+            app.clamp_cursors();
+            app.set_toast(
+                if app.hide_b4 {
+                    "Filter: Hide B4 on band"
+                } else {
+                    "Filter: Show B4"
+                },
+                false,
+            );
+        }
+        KeyCode::Char('/') => {
+            app.modal = Some(Modal::Search {
+                input: app.search_query.clone(),
+            });
+        }
+        _ => {}
+    }
+}
+
+fn select_tx(app: &mut App, slot: u8, now: bool) {
+    app.send(ClientCommand::SelectTx { slot, now });
+    app.set_toast(
+        format!("Selected Tx{slot}{}", if now { " (NOW)" } else { "" }),
+        false,
+    );
+}
+
+fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
+    match modal {
+        Modal::BandPicker { mut selected } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.modal = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !app.bands.is_empty() {
+                    selected = (selected + 1).min(app.bands.len() - 1);
+                    app.modal = Some(Modal::BandPicker { selected });
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected = selected.saturating_sub(1);
+                app.modal = Some(Modal::BandPicker { selected });
+            }
+            KeyCode::Enter => {
+                if let Some(band) = app.bands.get(selected).cloned() {
+                    app.send(ClientCommand::SetBand { index: band.index });
+                    app.set_toast(format!("Switching band -> {}", band.label), false);
+                }
+                app.modal = None;
+            }
+            _ => {}
+        },
+        Modal::LogPrompt(p) => match key.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.send(ClientCommand::LogQso {
+                    action: "accept".to_string(),
+                });
+                app.set_toast(format!("Logging QSO with {}...", p.call), false);
+                app.modal = None;
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                app.send(ClientCommand::LogQso {
+                    action: "reject".to_string(),
+                });
+                app.modal = None;
+            }
+            _ => {}
+        },
+        Modal::EditTx { slot, mut input } => match key.code {
+            KeyCode::Esc => app.modal = None,
+            KeyCode::Enter => {
+                app.send(ClientCommand::SetTxText {
+                    slot,
+                    text: input.clone(),
+                });
+                app.set_toast(format!("Updated Tx{slot}: {input}"), false);
+                app.modal = None;
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                app.modal = Some(Modal::EditTx { slot, input });
+            }
+            KeyCode::Char(ch) => {
+                input.push(ch.to_ascii_uppercase());
+                app.modal = Some(Modal::EditTx { slot, input });
+            }
+            _ => {}
+        },
+        Modal::Search { mut input } => match key.code {
+            KeyCode::Esc => app.modal = None,
+            KeyCode::Enter => {
+                app.search_query = input.trim().to_string();
+                app.clamp_cursors();
+                if app.search_query.is_empty() {
+                    app.set_toast("Search filter cleared", false);
+                } else {
+                    app.set_toast(format!("Filter: /{}", app.search_query), false);
+                }
+                app.modal = None;
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                app.modal = Some(Modal::Search { input });
+            }
+            KeyCode::Char(ch) => {
+                input.push(ch);
+                app.modal = Some(Modal::Search { input });
+            }
+            _ => {}
+        },
+        Modal::Help => match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
+                app.modal = None;
+            }
+            _ => {}
+        },
+    }
+}

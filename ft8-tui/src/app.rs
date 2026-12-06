@@ -1,0 +1,784 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ratatui::layout::Rect;
+use tokio::sync::mpsc;
+
+use crate::client::ClientEvent;
+use crate::logbook::{extract_tx_call, is_cq_message, mentions_call, Logbook};
+use crate::protocol::{
+    BandInfo, ClientCommand, DecodePayload, LogPromptPayload, ServerEvent, StatusPayload, TxPayload,
+};
+
+const MAX_BAND_ACTIVITY: usize = 2000;
+const MAX_MY_ACTIVITY: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    BandActivity,
+    MyActivity,
+}
+
+#[derive(Debug, Clone)]
+pub enum ActivityKind {
+    Decode {
+        snr: i32,
+        dt: f64,
+        raw: String,
+        low_confidence: bool,
+    },
+    Tx,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityItem {
+    pub time: String,
+    pub df: u32,
+    #[allow(dead_code)]
+    pub mode: String,
+    pub message: String,
+    pub kind: ActivityKind,
+    pub tx_call: Option<String>,
+    pub country: Option<String>,
+    pub is_cq: bool,
+    pub is_for_me: bool,
+    pub is_dx: bool,
+    pub b4_band: bool,
+    pub b4_any: bool,
+    pub arrived_at: Instant,
+}
+
+impl ActivityItem {
+    pub fn raw_for_reply(&self) -> Option<&str> {
+        match &self.kind {
+            ActivityKind::Decode { raw, .. } => Some(raw.as_str()),
+            ActivityKind::Tx => None,
+        }
+    }
+
+    pub fn is_tx(&self) -> bool {
+        matches!(self.kind, ActivityKind::Tx)
+    }
+
+    #[allow(dead_code)]
+    pub fn period_even(&self) -> Option<bool> {
+        let secs = parse_time_seconds(&self.time)?;
+        Some((secs / 15) % 2 == 0)
+    }
+}
+
+#[allow(dead_code)]
+pub fn parse_time_seconds(t: &str) -> Option<u32> {
+    if t.len() == 6 {
+        let hh: u32 = t[0..2].parse().ok()?;
+        let mm: u32 = t[2..4].parse().ok()?;
+        let ss: u32 = t[4..6].parse().ok()?;
+        Some(hh * 3600 + mm * 60 + ss)
+    } else if t.len() == 4 {
+        let hh: u32 = t[0..2].parse().ok()?;
+        let mm: u32 = t[2..4].parse().ok()?;
+        Some(hh * 3600 + mm * 60)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Modal {
+    BandPicker { selected: usize },
+    LogPrompt(LogPromptPayload),
+    EditTx { slot: u8, input: String },
+    Search { input: String },
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    pub is_error: bool,
+    pub expires_at: Instant,
+}
+
+pub struct App {
+    pub connected: bool,
+    pub disconnect_reason: String,
+    pub wsjtx_version: String,
+    pub status: StatusPayload,
+    pub bands: Vec<BandInfo>,
+    pub logbook: Logbook,
+    pub log_loaded: bool,
+    pub cty_loaded: bool,
+    pub cli_log_path: Option<PathBuf>,
+    pub cli_cty_path: Option<PathBuf>,
+
+    pub band_activity: Vec<ActivityItem>,
+    pub my_activity: Vec<ActivityItem>,
+
+    pub active_pane: Pane,
+    pub band_cursor: usize,
+    pub band_follow: bool,
+    pub band_scroll_offset: usize,
+    pub my_cursor: usize,
+    pub my_follow: bool,
+    pub my_scroll_offset: usize,
+
+    pub cq_only: bool,
+    pub hide_b4: bool,
+    pub search_query: String,
+
+    pub modal: Option<Modal>,
+    pub toast: Option<Toast>,
+    pub should_quit: bool,
+
+    // Cached layout areas for mouse click/scroll hit-testing
+    pub band_list_area: Rect,
+    pub my_list_area: Rect,
+    pub last_click: Option<(Pane, usize, Instant)>,
+
+    cmd_tx: mpsc::UnboundedSender<ClientCommand>,
+}
+
+impl App {
+    pub fn new(
+        cmd_tx: mpsc::UnboundedSender<ClientCommand>,
+        cli_log_path: Option<PathBuf>,
+        cli_cty_path: Option<PathBuf>,
+    ) -> Self {
+        let mut app = Self {
+            connected: false,
+            disconnect_reason: "Connecting to WSJT-X...".to_string(),
+            wsjtx_version: String::new(),
+            status: StatusPayload::default(),
+            bands: Vec::new(),
+            logbook: Logbook::default(),
+            log_loaded: false,
+            cty_loaded: false,
+            cli_log_path,
+            cli_cty_path,
+            band_activity: Vec::new(),
+            my_activity: Vec::new(),
+            active_pane: Pane::BandActivity,
+            band_cursor: 0,
+            band_follow: true,
+            band_scroll_offset: 0,
+            my_cursor: 0,
+            my_follow: true,
+            my_scroll_offset: 0,
+            cq_only: false,
+            hide_b4: false,
+            search_query: String::new(),
+            modal: None,
+            toast: None,
+            should_quit: false,
+            band_list_area: Rect::default(),
+            my_list_area: Rect::default(),
+            last_click: None,
+            cmd_tx,
+        };
+        app.try_load_logbook_and_cty(None, None);
+        app
+    }
+
+    pub fn try_load_logbook_and_cty(&mut self, log_hint: Option<&str>, data_dir_hint: Option<&str>) {
+        if !self.log_loaded {
+            let mut candidates = Vec::new();
+            if let Some(ref p) = self.cli_log_path {
+                candidates.push(p.clone());
+            }
+            if let Some(p) = log_hint.filter(|s| !s.is_empty()) {
+                candidates.push(PathBuf::from(p));
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                candidates.push(PathBuf::from(home).join(".local/share/WSJT-X/wsjtx_log.adi"));
+            }
+            for path in candidates {
+                if path.exists() {
+                    self.logbook.load_adif(&path);
+                    self.log_loaded = true;
+                    break;
+                }
+            }
+        }
+
+        if !self.cty_loaded {
+            let mut candidates = Vec::new();
+            if let Some(ref p) = self.cli_cty_path {
+                candidates.push(p.clone());
+            }
+            if let Some(dir) = data_dir_hint.filter(|s| !s.is_empty()) {
+                candidates.push(Path::new(dir).join("cty.dat"));
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                candidates.push(PathBuf::from(home).join(".local/share/WSJT-X/cty.dat"));
+            }
+            candidates.push(PathBuf::from("/usr/local/share/wsjtx/cty.dat"));
+            candidates.push(PathBuf::from("/usr/share/wsjtx/cty.dat"));
+            candidates.push(PathBuf::from("cty.dat"));
+            candidates.push(PathBuf::from("../cty.dat"));
+
+            for path in candidates {
+                if path.exists() {
+                    if self.logbook.load_cty(&path) > 0 {
+                        self.cty_loaded = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn send(&self, cmd: ClientCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            is_error,
+            expires_at: Instant::now() + Duration::from_secs(4),
+        });
+    }
+
+    pub fn tick(&mut self) {
+        if let Some(ref t) = self.toast {
+            if Instant::now() >= t.expires_at {
+                self.toast = None;
+            }
+        }
+    }
+
+    pub fn handle_client_event(&mut self, ev: ClientEvent) {
+        match ev {
+            ClientEvent::Connected => {
+                self.connected = true;
+                self.disconnect_reason.clear();
+                self.set_toast("Connected to WSJT-X", false);
+            }
+            ClientEvent::Disconnected(reason) => {
+                self.connected = false;
+                self.disconnect_reason = reason;
+            }
+            ClientEvent::Server(sev) => self.handle_server_event(sev),
+        }
+    }
+
+    fn handle_server_event(&mut self, sev: ServerEvent) {
+        match sev {
+            ServerEvent::Hello(h) => {
+                self.wsjtx_version = h.version;
+                self.bands = h.bands;
+                self.band_activity.clear();
+                self.my_activity.clear();
+                self.band_cursor = 0;
+                self.my_cursor = 0;
+                self.band_follow = true;
+                self.my_follow = true;
+                self.try_load_logbook_and_cty(Some(&h.log_path), Some(&h.data_dir));
+            }
+            ServerEvent::Status(st) => {
+                let band_changed = st.band != self.status.band && !st.band.is_empty();
+                let log_closed = !st.log_prompt_open && self.status.log_prompt_open;
+                self.status = st;
+                if band_changed {
+                    self.recompute_flags();
+                }
+                if log_closed && matches!(self.modal, Some(Modal::LogPrompt(_))) {
+                    self.modal = None;
+                }
+            }
+            ServerEvent::Decode(d) => {
+                self.push_decode(d);
+            }
+            ServerEvent::Tx(t) => {
+                self.push_tx(t);
+            }
+            ServerEvent::LogPrompt(p) => {
+                self.modal = Some(Modal::LogPrompt(p));
+            }
+            ServerEvent::QsoLogged(q) => {
+                self.logbook.mark_worked(&q.call, &q.band);
+                self.recompute_flags();
+                if matches!(self.modal, Some(Modal::LogPrompt(_))) {
+                    self.modal = None;
+                }
+                self.set_toast(
+                    format!(
+                        "Logged {} ({}) {} / {}",
+                        q.call, q.band, q.rpt_sent, q.rpt_rcvd
+                    ),
+                    false,
+                );
+            }
+            ServerEvent::Clear { window } => {
+                if window == 0 || window == 2 {
+                    self.band_activity.clear();
+                    self.band_cursor = 0;
+                    self.band_follow = true;
+                }
+                if window == 1 || window == 2 {
+                    self.my_activity.clear();
+                    self.my_cursor = 0;
+                    self.my_follow = true;
+                }
+            }
+            ServerEvent::Ack { cmd, message } => {
+                if !message.is_empty() {
+                    self.set_toast(format!("{cmd}: {message}"), false);
+                }
+            }
+            ServerEvent::Error { cmd, message } => {
+                self.set_toast(format!("{cmd}: {message}"), true);
+            }
+        }
+    }
+
+    fn build_decode_item(&self, d: DecodePayload) -> ActivityItem {
+        let tx_call = extract_tx_call(&d.message);
+        let country = tx_call
+            .as_deref()
+            .and_then(|c| self.logbook.lookup_country(c))
+            .map(|s| s.to_string());
+        let is_cq = is_cq_message(&d.message);
+        let is_for_me = mentions_call(&d.message, &self.status.my_call);
+        let is_dx = !self.status.dx_call.is_empty()
+            && mentions_call(&d.message, &self.status.dx_call);
+        let b4_band = tx_call
+            .as_deref()
+            .map(|c| self.logbook.is_worked_on_band(c, &self.status.band))
+            .unwrap_or(false);
+        let b4_any = tx_call
+            .as_deref()
+            .map(|c| self.logbook.is_worked_any(c))
+            .unwrap_or(false);
+
+        ActivityItem {
+            time: d.time,
+            df: d.df,
+            mode: d.mode,
+            message: d.message,
+            kind: ActivityKind::Decode {
+                snr: d.snr,
+                dt: d.dt,
+                raw: d.raw,
+                low_confidence: d.low_confidence,
+            },
+            tx_call,
+            country,
+            is_cq,
+            is_for_me,
+            is_dx,
+            b4_band,
+            b4_any,
+            arrived_at: Instant::now(),
+        }
+    }
+
+    fn is_relevant_to_me(&self, item: &ActivityItem) -> bool {
+        if item.is_tx() || item.is_for_me || item.is_dx {
+            return true;
+        }
+        if self.status.rx_df > 0 && item.df.abs_diff(self.status.rx_df) <= 12 {
+            return true;
+        }
+        false
+    }
+
+    fn push_decode(&mut self, d: DecodePayload) {
+        let item = self.build_decode_item(d);
+        let relevant = self.is_relevant_to_me(&item);
+
+        self.band_activity.push(item.clone());
+        if self.band_activity.len() > MAX_BAND_ACTIVITY {
+            self.band_activity.remove(0);
+            if !self.band_follow && self.band_cursor > 0 {
+                self.band_cursor -= 1;
+            }
+        }
+        if self.band_follow {
+            let len = self.filtered_band_indices().len();
+            if len > 0 {
+                self.band_cursor = len - 1;
+            }
+        }
+
+        if relevant {
+            self.my_activity.push(item);
+            if self.my_activity.len() > MAX_MY_ACTIVITY {
+                self.my_activity.remove(0);
+                if !self.my_follow && self.my_cursor > 0 {
+                    self.my_cursor -= 1;
+                }
+            }
+            if self.my_follow && !self.my_activity.is_empty() {
+                self.my_cursor = self.my_activity.len() - 1;
+            }
+        }
+    }
+
+    fn push_tx(&mut self, t: TxPayload) {
+        let item = ActivityItem {
+            time: t.time,
+            df: t.df,
+            mode: t.mode,
+            message: t.message,
+            kind: ActivityKind::Tx,
+            tx_call: None,
+            country: None,
+            is_cq: false,
+            is_for_me: false,
+            is_dx: false,
+            b4_band: false,
+            b4_any: false,
+            arrived_at: Instant::now(),
+        };
+        self.my_activity.push(item);
+        if self.my_activity.len() > MAX_MY_ACTIVITY {
+            self.my_activity.remove(0);
+            if !self.my_follow && self.my_cursor > 0 {
+                self.my_cursor -= 1;
+            }
+        }
+        if self.my_follow && !self.my_activity.is_empty() {
+            self.my_cursor = self.my_activity.len() - 1;
+        }
+    }
+
+    fn recompute_flags(&mut self) {
+        for list in [&mut self.band_activity, &mut self.my_activity] {
+            for item in list.iter_mut() {
+                if let Some(ref call) = item.tx_call {
+                    item.b4_band = self.logbook.is_worked_on_band(call, &self.status.band);
+                    item.b4_any = self.logbook.is_worked_any(call);
+                }
+                item.is_for_me = mentions_call(&item.message, &self.status.my_call);
+            }
+        }
+    }
+
+    pub fn filtered_band_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        self.band_activity
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if self.cq_only && !item.is_cq && !item.is_for_me {
+                    return false;
+                }
+                if self.hide_b4 && item.b4_band && !item.is_for_me {
+                    return false;
+                }
+                if !q.is_empty() {
+                    let msg_match = item.message.to_ascii_lowercase().contains(&q);
+                    let cty_match = item
+                        .country
+                        .as_deref()
+                        .map(|c| c.to_ascii_lowercase().contains(&q))
+                        .unwrap_or(false);
+                    if !msg_match && !cty_match {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn clamp_cursors(&mut self) {
+        let blen = self.filtered_band_indices().len();
+        if blen == 0 {
+            self.band_cursor = 0;
+        } else if self.band_follow || self.band_cursor >= blen {
+            self.band_cursor = blen - 1;
+        }
+
+        let mlen = self.my_activity.len();
+        if mlen == 0 {
+            self.my_cursor = 0;
+        } else if self.my_follow || self.my_cursor >= mlen {
+            self.my_cursor = mlen - 1;
+        }
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        match self.active_pane {
+            Pane::BandActivity => {
+                let len = self.filtered_band_indices().len();
+                if len == 0 {
+                    return;
+                }
+                let next = (self.band_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                self.band_cursor = next;
+                self.band_follow = next == len - 1;
+            }
+            Pane::MyActivity => {
+                let len = self.my_activity.len();
+                if len == 0 {
+                    return;
+                }
+                let next = (self.my_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                self.my_cursor = next;
+                self.my_follow = next == len - 1;
+            }
+        }
+    }
+
+    pub fn jump_top(&mut self) {
+        match self.active_pane {
+            Pane::BandActivity => {
+                self.band_cursor = 0;
+                self.band_follow = false;
+            }
+            Pane::MyActivity => {
+                self.my_cursor = 0;
+                self.my_follow = false;
+            }
+        }
+    }
+
+    pub fn jump_bottom(&mut self) {
+        match self.active_pane {
+            Pane::BandActivity => {
+                let len = self.filtered_band_indices().len();
+                self.band_cursor = len.saturating_sub(1);
+                self.band_follow = true;
+            }
+            Pane::MyActivity => {
+                let len = self.my_activity.len();
+                self.my_cursor = len.saturating_sub(1);
+                self.my_follow = true;
+            }
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&ActivityItem> {
+        match self.active_pane {
+            Pane::BandActivity => {
+                let indices = self.filtered_band_indices();
+                let real_idx = *indices.get(self.band_cursor)?;
+                self.band_activity.get(real_idx)
+            }
+            Pane::MyActivity => self.my_activity.get(self.my_cursor),
+        }
+    }
+
+    pub fn reply_selected(&mut self, shift: bool) {
+        let Some(item) = self.selected_item().cloned() else {
+            self.set_toast("No decode selected", true);
+            return;
+        };
+        let Some(raw) = item.raw_for_reply() else {
+            self.set_toast("Cannot reply to your own TX line", true);
+            return;
+        };
+        let label = item
+            .tx_call
+            .as_deref()
+            .unwrap_or(item.message.as_str())
+            .to_string();
+        self.send(ClientCommand::Reply {
+            raw: raw.to_string(),
+            shift,
+            ctrl: false,
+            enable_tx: true,
+        });
+        self.set_toast(format!("Replying to {label} ({} Hz)", item.df), false);
+    }
+
+    pub fn auto_clear_tx_df(&mut self) {
+        let cutoff = Instant::now() - Duration::from_secs(120);
+        let freqs: Vec<u32> = self
+            .band_activity
+            .iter()
+            .rev()
+            .take(120)
+            .filter(|i| i.arrived_at >= cutoff && i.df >= 250 && i.df <= 2750)
+            .map(|i| i.df)
+            .collect();
+
+        let best = find_clear_tx_df(&freqs, 300, 2700);
+        self.send(ClientCommand::SetTxDf { df: best });
+        self.set_toast(format!("Auto clear TX DF -> {best} Hz"), false);
+    }
+
+    pub fn nudge_tx_df(&mut self, delta: i32) {
+        let cur = if self.status.tx_df == 0 {
+            1500
+        } else {
+            self.status.tx_df as i32
+        };
+        let next = (cur + delta).clamp(200, 3000) as u32;
+        self.send(ClientCommand::SetTxDf { df: next });
+        self.set_toast(format!("TX DF -> {next} Hz"), false);
+    }
+
+    pub fn open_band_picker(&mut self) {
+        if self.bands.is_empty() {
+            self.set_toast("No band list received yet", true);
+            return;
+        }
+        let current = self
+            .bands
+            .iter()
+            .position(|b| b.label.eq_ignore_ascii_case(&self.status.band))
+            .unwrap_or(0);
+        self.modal = Some(Modal::BandPicker { selected: current });
+    }
+
+    pub fn open_edit_tx(&mut self, slot: u8) {
+        let current = self
+            .status
+            .tx_messages
+            .get((slot.saturating_sub(1)) as usize)
+            .cloned()
+            .unwrap_or_default();
+        self.modal = Some(Modal::EditTx {
+            slot,
+            input: current,
+        });
+    }
+
+    pub fn handle_mouse_click(&mut self, col: u16, row: u16) {
+        if self.modal.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if contains(self.band_list_area, col, row) {
+            self.active_pane = Pane::BandActivity;
+            let rel = (row - self.band_list_area.y) as usize;
+            let idx = self.band_scroll_offset + rel;
+            let len = self.filtered_band_indices().len();
+            if idx < len {
+                let is_double = self.last_click.map_or(false, |(p, i, t)| {
+                    p == Pane::BandActivity
+                        && i == idx
+                        && now.duration_since(t) <= Duration::from_millis(450)
+                });
+                self.band_cursor = idx;
+                self.band_follow = idx == len - 1;
+                if is_double {
+                    self.last_click = None;
+                    self.reply_selected(false);
+                } else {
+                    self.last_click = Some((Pane::BandActivity, idx, now));
+                }
+            }
+        } else if contains(self.my_list_area, col, row) {
+            self.active_pane = Pane::MyActivity;
+            let rel = (row - self.my_list_area.y) as usize;
+            let idx = self.my_scroll_offset + rel;
+            let len = self.my_activity.len();
+            if idx < len {
+                let is_double = self.last_click.map_or(false, |(p, i, t)| {
+                    p == Pane::MyActivity
+                        && i == idx
+                        && now.duration_since(t) <= Duration::from_millis(450)
+                });
+                self.my_cursor = idx;
+                self.my_follow = idx == len - 1;
+                if is_double {
+                    self.last_click = None;
+                    self.reply_selected(false);
+                } else {
+                    self.last_click = Some((Pane::MyActivity, idx, now));
+                }
+            }
+        }
+    }
+
+    pub fn handle_mouse_scroll(&mut self, col: u16, row: u16, delta: isize) {
+        if self.modal.is_some() {
+            return;
+        }
+        if contains(self.band_list_area, col, row) {
+            self.active_pane = Pane::BandActivity;
+            self.move_cursor(delta);
+        } else if contains(self.my_list_area, col, row) {
+            self.active_pane = Pane::MyActivity;
+            self.move_cursor(delta);
+        }
+    }
+}
+
+fn contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x && col < r.x.saturating_add(r.width) && row >= r.y && row < r.y.saturating_add(r.height)
+}
+
+pub fn find_clear_tx_df(occupied: &[u32], min_hz: u32, max_hz: u32) -> u32 {
+    if occupied.is_empty() {
+        return 1500;
+    }
+    let mut pts: Vec<u32> = occupied
+        .iter()
+        .copied()
+        .filter(|&f| f >= min_hz && f <= max_hz)
+        .collect();
+    pts.push(min_hz);
+    pts.push(max_hz);
+    pts.sort_unstable();
+    pts.dedup();
+
+    let mut best_gap = 0u32;
+    let mut best_mid = 1500u32;
+    for w in pts.windows(2) {
+        let gap = w[1].saturating_sub(w[0]);
+        if gap > best_gap {
+            best_gap = gap;
+            best_mid = (w[0] + w[1]) / 2;
+        }
+    }
+    // Round to nearest 10 Hz
+    ((best_mid + 5) / 10 * 10).clamp(min_hz, max_hz)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_clear_tx_df() {
+        let occupied = vec![400, 600, 800, 1000, 2200, 2400];
+        let best = find_clear_tx_df(&occupied, 300, 2700);
+        assert_eq!(best, 1600);
+    }
+
+    #[test]
+    fn test_my_activity_routing() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(tx, None, None);
+        app.status.my_call = "BG0XXX".to_string();
+        app.status.dx_call = "JA1ABC".to_string();
+        app.status.rx_df = 1500;
+
+        app.push_decode(DecodePayload {
+            is_new: true,
+            time: "045445".to_string(),
+            snr: -10,
+            dt: 0.1,
+            df: 1200,
+            mode: "~".to_string(),
+            message: "CQ K1XYZ FN42".to_string(),
+            raw: "045445 -10  0.1 1200 ~  CQ K1XYZ FN42".to_string(),
+            low_confidence: false,
+            off_air: false,
+        });
+        assert_eq!(app.band_activity.len(), 1);
+        assert_eq!(app.my_activity.len(), 0);
+
+        app.push_decode(DecodePayload {
+            is_new: true,
+            time: "045500".to_string(),
+            snr: -8,
+            dt: 0.2,
+            df: 1800,
+            mode: "~".to_string(),
+            message: "BG0XXX JA1ABC -12".to_string(),
+            raw: "045500  -8  0.2 1800 ~  BG0XXX JA1ABC -12".to_string(),
+            low_confidence: false,
+            off_air: false,
+        });
+        assert_eq!(app.band_activity.len(), 2);
+        assert_eq!(app.my_activity.len(), 1);
+        assert!(app.my_activity[0].is_for_me);
+    }
+}
