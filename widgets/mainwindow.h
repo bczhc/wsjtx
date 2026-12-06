@@ -975,6 +975,7 @@ private:
   MessageClient * m_messageClient;
   ControlServer * m_controlServer;
   bool m_pendingRemoteLog {false};
+  QString m_customTx6;
   PSKReporter m_psk_Reporter;
   DisplayManual m_manual;
   QHash<QString, QVariant> m_pwrBandTxMemory; // Remembers power level by band

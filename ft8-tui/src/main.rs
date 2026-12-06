@@ -409,6 +409,22 @@ fn select_tx(app: &mut App, slot: u8, now: bool) {
 
 fn handle_text_input_key(input: &mut TextInput, key: &KeyEvent, uppercase: bool) -> bool {
     match key.code {
+        KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.move_word_left();
+            true
+        }
+        KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            input.move_word_right();
+            true
+        }
+        KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
+            input.move_word_left();
+            true
+        }
+        KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
+            input.move_word_right();
+            true
+        }
         KeyCode::Left => {
             input.move_left();
             true

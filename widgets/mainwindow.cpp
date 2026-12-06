@@ -9513,6 +9513,11 @@ void MainWindow::setTxMsg(int n)
 
 void MainWindow::genCQMsg ()
 {
+  if (!m_customTx6.isEmpty ())
+    {
+      msgtype (m_customTx6, ui->tx6);
+      return;
+    }
   auto const& my_callsign = m_config.my_callsign ();
   auto is_compound = my_callsign != m_baseCall;
   auto is_type_two = !is77BitMode () && is_compound && stdCall (m_baseCall) && !shortList (my_callsign);
@@ -17765,7 +17770,9 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
       auto const text = cmd.value (QStringLiteral ("text")).toString ().trimmed ();
       if (!text.isEmpty ())
         {
-          ui->tx6->setText (text);
+          m_customTx6 = text.toUpper ();
+          ui->tx6->setText (m_customTx6);
+          on_tx6_editingFinished ();
         }
       on_txb6_clicked ();
       tx_watchdog (false);
@@ -17827,7 +17834,23 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
         case 3: ui->tx3->setText (text); break;
         case 4: ui->tx4->setText (text); break;
         case 5: ui->tx5->setCurrentText (text); break;
-        case 6: ui->tx6->setText (text); break;
+        case 6:
+          {
+            auto const trimmed = text.trimmed ().toUpper ();
+            if (trimmed.isEmpty ())
+              {
+                m_customTx6.clear ();
+                m_CQtype = QStringLiteral ("CQ");
+                genCQMsg ();
+              }
+            else
+              {
+                m_customTx6 = trimmed;
+                ui->tx6->setText (m_customTx6);
+                on_tx6_editingFinished ();
+              }
+            break;
+          }
         default:
           replyAck (false, QStringLiteral ("slot must be 1..6"));
           return;

@@ -163,6 +163,34 @@ impl TextInput {
         self.cursor = self.len_chars();
     }
 
+    pub fn move_word_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut p = self.cursor.min(chars.len());
+        while p > 0 && chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        while p > 0 && !chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        self.cursor = p;
+    }
+
+    pub fn move_word_right(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        let mut p = self.cursor.min(len);
+        while p < len && !chars[p].is_whitespace() {
+            p += 1;
+        }
+        while p < len && chars[p].is_whitespace() {
+            p += 1;
+        }
+        self.cursor = p;
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
@@ -1820,5 +1848,19 @@ mod tests {
         // Even after clearing Band Activity, session cache retains the grid
         app.band_activity.clear();
         assert_eq!(app.lookup_session_grid("JA1ABC").as_deref(), Some("PM95"));
+    }
+
+    #[test]
+    fn test_text_input_word_jump() {
+        let mut inp = TextInput::new("CQ DX BD4WMQ OM91");
+        assert_eq!(inp.cursor, 17);
+        inp.move_word_left();
+        assert_eq!(inp.cursor, 13); // before OM91
+        inp.move_word_left();
+        assert_eq!(inp.cursor, 6); // before BD4WMQ
+        inp.move_word_right();
+        assert_eq!(inp.cursor, 13); // before OM91
+        inp.move_word_right();
+        assert_eq!(inp.cursor, 17); // end
     }
 }

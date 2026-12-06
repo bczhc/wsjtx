@@ -1199,7 +1199,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &mut Modal) {
                 Line::from(input_spans),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  [←/→/Home/End/Del/Ctrl+U/W]Edit   [Enter]Save   [Ctrl+Q/Esc]Cancel",
+                    "  [←/→  Ctrl+←/→  Home/End  Ctrl+U/W]Edit  [Enter]Save  [Ctrl+Q/Esc]Cancel",
                     Style::default().fg(Color::DarkGray),
                 )),
             ];
