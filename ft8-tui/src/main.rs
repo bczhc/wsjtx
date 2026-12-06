@@ -110,6 +110,12 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, args: Ar
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.handle_mouse_click(mouse.column, mouse.row);
                             }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                app.handle_mouse_drag(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                app.handle_mouse_up();
+                            }
                             MouseEventKind::ScrollUp => {
                                 app.handle_mouse_scroll(mouse.column, mouse.row, -3);
                             }
@@ -196,6 +202,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.modal = Some(Modal::Help),
+
+        // Pane resizing (keyboard: < > / Ctrl+←→ for left/right, - + / Ctrl+↑↓ for right top/bottom, 0 reset)
+        KeyCode::Char('<') => app.adjust_left_pct(-3),
+        KeyCode::Char('>') => app.adjust_left_pct(3),
+        KeyCode::Char('-') => app.adjust_right_top_pct(-5),
+        KeyCode::Char('+') | KeyCode::Char('=') => app.adjust_right_top_pct(5),
+        KeyCode::Char('0') => app.reset_layout(),
+        KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => app.adjust_left_pct(-3),
+        KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => app.adjust_left_pct(3),
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => app.adjust_right_top_pct(-5),
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => app.adjust_right_top_pct(5),
 
         // Pane switching: h/l for Left<->Right, Tab only for Right Top<->Bottom
         KeyCode::Left | KeyCode::Char('h') => app.focus_left(),

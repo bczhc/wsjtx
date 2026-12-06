@@ -130,6 +130,12 @@ impl LogForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragTarget {
+    VerticalSplit,
+    HorizontalSplit,
+}
+
 #[derive(Debug, Clone)]
 pub enum Modal {
     BandPicker { selected: usize, freq_input: String },
@@ -187,6 +193,14 @@ pub struct App {
     pub toast: Option<Toast>,
     pub should_quit: bool,
 
+    // Pane split proportions (resizable via keyboard or mouse drag)
+    pub left_pct: u16,
+    pub right_top_pct: u16,
+    pub panes_area: Rect,
+    pub right_col_x: u16,
+    pub right_split_y: u16,
+    pub dragging: Option<DragTarget>,
+
     // Cached layout areas & visible row maps for accurate mouse hit-testing
     pub band_list_area: Rect,
     pub band_visible_rows: Vec<Option<usize>>,
@@ -237,6 +251,12 @@ impl App {
             modal: None,
             toast: None,
             should_quit: false,
+            left_pct: 45,
+            right_top_pct: 55,
+            panes_area: Rect::default(),
+            right_col_x: 0,
+            right_split_y: 0,
+            dragging: None,
             band_list_area: Rect::default(),
             band_visible_rows: Vec::new(),
             cq_list_area: Rect::default(),
@@ -1077,9 +1097,63 @@ impl App {
         });
     }
 
+    pub fn adjust_left_pct(&mut self, delta: i16) {
+        self.left_pct = (self.left_pct as i16 + delta).clamp(20, 78) as u16;
+    }
+
+    pub fn adjust_right_top_pct(&mut self, delta: i16) {
+        self.right_top_pct = (self.right_top_pct as i16 + delta).clamp(20, 80) as u16;
+    }
+
+    pub fn reset_layout(&mut self) {
+        self.left_pct = 45;
+        self.right_top_pct = 55;
+        self.set_toast("Layout reset (45% / 55%)", false);
+    }
+
+    pub fn handle_mouse_drag(&mut self, col: u16, row: u16) {
+        let Some(target) = self.dragging else {
+            return;
+        };
+        match target {
+            DragTarget::VerticalSplit => {
+                if self.panes_area.width > 10 {
+                    let rel = col.saturating_sub(self.panes_area.x) as u32;
+                    let pct = ((rel * 100) / self.panes_area.width as u32) as u16;
+                    self.left_pct = pct.clamp(20, 78);
+                }
+            }
+            DragTarget::HorizontalSplit => {
+                if self.panes_area.height > 6 {
+                    let rel = row.saturating_sub(self.panes_area.y) as u32;
+                    let pct = ((rel * 100) / self.panes_area.height as u32) as u16;
+                    self.right_top_pct = pct.clamp(20, 80);
+                }
+            }
+        }
+    }
+
+    pub fn handle_mouse_up(&mut self) {
+        self.dragging = None;
+    }
+
     pub fn handle_mouse_click(&mut self, col: u16, row: u16) {
         if self.modal.is_some() {
             return;
+        }
+        // Check if user grabbed the vertical or horizontal pane divider border
+        if contains(self.panes_area, col, row) {
+            if self.right_col_x > 0 && col.abs_diff(self.right_col_x) <= 1 {
+                self.dragging = Some(DragTarget::VerticalSplit);
+                return;
+            }
+            if col >= self.right_col_x
+                && self.right_split_y > 0
+                && row.abs_diff(self.right_split_y) <= 1
+            {
+                self.dragging = Some(DragTarget::HorizontalSplit);
+                return;
+            }
         }
         let now = Instant::now();
         if contains(self.band_list_area, col, row) {

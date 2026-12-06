@@ -353,15 +353,30 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_panes(f: &mut Frame, app: &mut App, area: Rect) {
+    app.panes_area = area;
+    let left_pct = app.left_pct.clamp(20, 78);
+    let right_pct = 100 - left_pct;
+    let top_pct = app.right_top_pct.clamp(20, 80);
+    let bot_pct = 100 - top_pct;
+
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .constraints([
+            Constraint::Percentage(left_pct),
+            Constraint::Percentage(right_pct),
+        ])
         .split(area);
 
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([
+            Constraint::Percentage(top_pct),
+            Constraint::Percentage(bot_pct),
+        ])
         .split(cols[1]);
+
+    app.right_col_x = cols[1].x;
+    app.right_split_y = right_rows[1].y;
 
     draw_band_activity(f, app, cols[0]);
     draw_new_cq(f, app, right_rows[0]);
@@ -1254,6 +1269,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 )),
                 Line::from("  h / l (← / →)         Switch Left (Band) <-> Right pane"),
                 Line::from("  Tab                   Toggle Right Top (New CQ) <-> Right Bottom (My Activity)"),
+                Line::from("  < / >  (- / +)  0     Resize Left/Right  |  Resize Right Top/Bottom  |  Reset (or drag border)"),
                 Line::from("  j / k / PgUp / PgDn   Move cursor   |   g / G : Top / Bottom"),
                 Line::from("  Click / Double-Click  Select row    |   Double-click to Reply"),
                 Line::from(Span::styled(
