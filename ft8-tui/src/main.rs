@@ -33,9 +33,13 @@ struct Args {
     #[arg(short, long, env = "WSJTX_CTL_SOCKET", default_value = "/tmp/wsjtx-ctl.sock")]
     socket: PathBuf,
 
-    /// Optional explicit path to wsjtx_log.adi
+    /// Optional explicit path to primary wsjtx_log.adi
     #[arg(long)]
     log_path: Option<PathBuf>,
+
+    /// Additional ADIF log files to merge for B4 / New CQ filtering (repeatable)
+    #[arg(short = 'e', long = "extra-log", env = "FT8_TUI_EXTRA_LOGS", value_delimiter = ':')]
+    extra_logs: Vec<PathBuf>,
 
     /// Optional explicit path to cty.dat
     #[arg(long)]
@@ -78,7 +82,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, args: Ar
 
     client::spawn_client(args.socket, event_tx, cmd_rx);
 
-    let mut app = App::new(cmd_tx, args.log_path, args.cty_path);
+    let mut app = App::new(cmd_tx, args.log_path, args.extra_logs, args.cty_path);
     let mut term_events = EventStream::new();
     let mut tick_interval = tokio::time::interval(Duration::from_millis(120));
 
@@ -141,15 +145,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.modal = Some(Modal::Help),
 
-        // Pane switching
-        KeyCode::Tab | KeyCode::BackTab => {
+        // Pane switching: Tab cycles Band -> NewCQ -> MyActivity
+        KeyCode::Tab => app.cycle_pane(true),
+        KeyCode::BackTab => app.cycle_pane(false),
+        KeyCode::Left | KeyCode::Char('h') => app.active_pane = Pane::BandActivity,
+        KeyCode::Right | KeyCode::Char('l') => {
             app.active_pane = match app.active_pane {
-                Pane::BandActivity => Pane::MyActivity,
-                Pane::MyActivity => Pane::BandActivity,
+                Pane::BandActivity => Pane::NewCq,
+                Pane::NewCq => Pane::MyActivity,
+                Pane::MyActivity => Pane::NewCq,
             };
         }
-        KeyCode::Left | KeyCode::Char('h') => app.active_pane = Pane::BandActivity,
-        KeyCode::Right | KeyCode::Char('l') => app.active_pane = Pane::MyActivity,
 
         // Cursor navigation
         KeyCode::Down | KeyCode::Char('j') => app.move_cursor(1),
@@ -192,10 +198,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('t') => {
             let next = !app.status.tx_even;
             app.send(ClientCommand::SetTxEven { even: next });
-            app.set_toast(
-                if next { "TX Slot: EVEN" } else { "TX Slot: ODD" },
-                false,
-            );
+            app.set_toast(if next { "TX Slot: EVEN" } else { "TX Slot: ODD" }, false);
         }
 
         // Toggle Hold Tx Freq
@@ -203,7 +206,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             let next = !app.status.hold_tx_freq;
             app.send(ClientCommand::SetHoldTx { hold: next });
             app.set_toast(
-                if next { "Hold TX Freq: ON" } else { "Hold TX Freq: OFF" },
+                if next {
+                    "Hold TX Freq: ON"
+                } else {
+                    "Hold TX Freq: OFF"
+                },
                 false,
             );
         }
@@ -233,8 +240,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('E') => app.open_edit_tx(5),
         KeyCode::Char('C') => app.open_edit_tx(6),
 
-        // Band picker, Log QSO, Tune, Clear
+        // Band picker & manual frequency
         KeyCode::Char('b') => app.open_band_picker(),
+
+        // Add extra ADIF log dynamically
+        KeyCode::Char('A') => {
+            app.modal = Some(Modal::AddAdif {
+                input: String::new(),
+            });
+        }
+
+        // Log QSO, Tune
         KeyCode::Char('L') | KeyCode::Char('w') => {
             if app.status.dx_call.is_empty() && !app.status.log_prompt_open {
                 app.set_toast("No active DX call to log", true);
@@ -254,16 +270,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.send(ClientCommand::Tune { enabled: next });
             app.set_toast(if next { "Tune: ON" } else { "Tune: OFF" }, false);
         }
-        KeyCode::Char('x') => {
-            app.send(ClientCommand::Clear { window: 2 });
-            app.band_activity.clear();
-            app.my_activity.clear();
-            app.band_cursor = 0;
-            app.my_cursor = 0;
-            app.band_follow = true;
-            app.my_follow = true;
-            app.set_toast("Cleared activity windows", false);
-        }
+
+        // Per-pane clear (x) vs Clear all (X)
+        KeyCode::Char('x') => app.clear_active_pane(),
+        KeyCode::Char('X') => app.clear_all_panes(),
 
         // Filters
         KeyCode::Char('Q') => {
@@ -283,7 +293,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.clamp_cursors();
             app.set_toast(
                 if app.hide_b4 {
-                    "Filter: Hide B4 on band"
+                    "Filter: Hide B4 on band+mode"
                 } else {
                     "Filter: Show B4"
                 },
@@ -309,24 +319,92 @@ fn select_tx(app: &mut App, slot: u8, now: bool) {
 
 fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
     match modal {
-        Modal::BandPicker { mut selected } => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => app.modal = None,
-            KeyCode::Down | KeyCode::Char('j') => {
+        Modal::BandPicker {
+            mut selected,
+            mut freq_input,
+        } => match key.code {
+            KeyCode::Esc => app.modal = None,
+            KeyCode::Char('q') if freq_input.is_empty() => app.modal = None,
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                freq_input.clear();
+                app.modal = Some(Modal::BandPicker {
+                    selected,
+                    freq_input,
+                });
+            }
+            KeyCode::Down | KeyCode::Char('j') if freq_input.is_empty() => {
                 if !app.bands.is_empty() {
                     selected = (selected + 1).min(app.bands.len() - 1);
-                    app.modal = Some(Modal::BandPicker { selected });
+                    app.modal = Some(Modal::BandPicker {
+                        selected,
+                        freq_input,
+                    });
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k') if freq_input.is_empty() => {
                 selected = selected.saturating_sub(1);
-                app.modal = Some(Modal::BandPicker { selected });
+                app.modal = Some(Modal::BandPicker {
+                    selected,
+                    freq_input,
+                });
+            }
+            KeyCode::Down => {
+                freq_input.clear();
+                if !app.bands.is_empty() {
+                    selected = (selected + 1).min(app.bands.len() - 1);
+                }
+                app.modal = Some(Modal::BandPicker {
+                    selected,
+                    freq_input,
+                });
+            }
+            KeyCode::Up => {
+                freq_input.clear();
+                selected = selected.saturating_sub(1);
+                app.modal = Some(Modal::BandPicker {
+                    selected,
+                    freq_input,
+                });
+            }
+            KeyCode::Backspace => {
+                freq_input.pop();
+                app.modal = Some(Modal::BandPicker {
+                    selected,
+                    freq_input,
+                });
+            }
+            KeyCode::Char(ch)
+                if ch.is_ascii_digit()
+                    || matches!(ch, '.' | 'm' | 'M' | 'k' | 'K' | 'h' | 'H' | 'z' | 'Z') =>
+            {
+                // Avoid hijacking single 'k' navigation when freq_input is empty
+                if ch == 'k' && freq_input.is_empty() {
+                    selected = selected.saturating_sub(1);
+                } else {
+                    freq_input.push(ch);
+                }
+                app.modal = Some(Modal::BandPicker {
+                    selected,
+                    freq_input,
+                });
             }
             KeyCode::Enter => {
-                if let Some(band) = app.bands.get(selected).cloned() {
-                    app.send(ClientCommand::SetBand { index: band.index });
-                    app.set_toast(format!("Switching band -> {}", band.label), false);
+                if !freq_input.trim().is_empty() {
+                    if app.submit_manual_freq(&freq_input) {
+                        app.modal = None;
+                    } else {
+                        app.modal = Some(Modal::BandPicker {
+                            selected,
+                            freq_input,
+                        });
+                    }
+                } else {
+                    if let Some(band) = app.bands.get(selected).cloned() {
+                        app.send(ClientCommand::SetBand { index: band.index });
+                        app.set_toast(format!("Switching band -> {}", band.label), false);
+                    }
+                    app.modal = None;
                 }
-                app.modal = None;
             }
             _ => {}
         },
@@ -363,6 +441,22 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             KeyCode::Char(ch) => {
                 input.push(ch.to_ascii_uppercase());
                 app.modal = Some(Modal::EditTx { slot, input });
+            }
+            _ => {}
+        },
+        Modal::AddAdif { mut input } => match key.code {
+            KeyCode::Esc => app.modal = None,
+            KeyCode::Enter => {
+                app.add_extra_adif(&input);
+                app.modal = None;
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                app.modal = Some(Modal::AddAdif { input });
+            }
+            KeyCode::Char(ch) => {
+                input.push(ch);
+                app.modal = Some(Modal::AddAdif { input });
             }
             _ => {}
         },

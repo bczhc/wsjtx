@@ -7653,7 +7653,7 @@ void MainWindow::band_activity_cleared ()
   m_messageClient->decodes_cleared ();
   if (m_controlServer)
     {
-      m_controlServer->clearHistory ();
+      m_controlServer->clearHistory (0);
       QJsonObject obj;
       obj.insert (QStringLiteral ("type"), QStringLiteral ("clear"));
       obj.insert (QStringLiteral ("window"), 0);
@@ -7667,6 +7667,14 @@ void MainWindow::rx_frequency_activity_cleared ()
 {
   m_QSOText.clear();
   set_dateTimeQSO(-1);          // G4WJS: why do we do this?
+  if (m_controlServer)
+    {
+      m_controlServer->clearHistory (1);
+      QJsonObject obj;
+      obj.insert (QStringLiteral ("type"), QStringLiteral ("clear"));
+      obj.insert (QStringLiteral ("window"), 1);
+      m_controlServer->broadcast (obj);
+    }
 }
 
 void MainWindow::decodeBusy(bool b)                             //decodeBusy()
@@ -17840,6 +17848,22 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
           return;
         }
       ui->RxFreqSpinBox->setValue (df);
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_freq"))
+    {
+      auto const freq = static_cast<Frequency> (cmd.value (QStringLiteral ("freq")).toVariant ().toULongLong ());
+      if (freq < 100000 || freq > 250000000000ULL)
+        {
+          replyAck (false, QStringLiteral ("freq out of valid range (Hz)"));
+          return;
+        }
+      m_bandEdited = true;
+      band_changed (freq);
+      m_wideGraph->setRxBand (m_config.bands ()->find (freq));
       statusUpdate ();
       replyAck (true);
       return;

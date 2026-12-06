@@ -232,6 +232,9 @@ pub enum ClientCommand {
     SetBand {
         index: usize,
     },
+    SetFreq {
+        freq: u64,
+    },
     SetDecodeRange {
         low: i32,
         high: i32,

@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::{ActivityItem, ActivityKind, App, Modal, Pane};
+use crate::logbook::parse_frequency_input;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.clamp_cursors();
@@ -14,7 +15,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4), // Top status bar (2 inner lines + border)
-            Constraint::Min(8),    // Dual activity panes
+            Constraint::Min(10),   // Main 3-pane workspace
             Constraint::Length(5), // Tx1-Tx6 + keybind/toast bar
         ])
         .split(f.area());
@@ -37,11 +38,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
     let bar_width = 12usize;
     let filled = ((in_slot + 1) * bar_width / tr as usize).min(bar_width);
-    let progress_bar = format!(
-        "{}{}",
-        "█".repeat(filled),
-        "░".repeat(bar_width - filled)
-    );
+    let progress_bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_width - filled));
 
     let freq_mhz = if app.status.dial_freq > 0 {
         format!("{:.4} MHz", app.status.dial_freq as f64 / 1_000_000.0)
@@ -94,11 +91,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw(" │ "),
         Span::styled(
-            if app.status.mode.is_empty() {
-                "FT8"
-            } else {
-                &app.status.mode
-            },
+            app.effective_mode().to_string(),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -131,7 +124,6 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         period_style,
     ));
 
-    // Line 2: RX/TX DF, Hold, Even/Odd, DX, TX/DEC/Watchdog badges, Filters
     let mut line2 = Vec::new();
     if !app.connected {
         line2.push(Span::styled(
@@ -266,8 +258,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(Color::DarkGray))
         .title(Span::styled(
             format!(
-                " FT8-TUI  BW:{}..{}Hz ",
-                app.status.decode_freq_low, app.status.decode_freq_high
+                " FT8-TUI  BW:{}..{}Hz  Logs:{} ({} QSOs) ",
+                app.status.decode_freq_low,
+                app.status.decode_freq_high,
+                app.logbook.loaded_adif_paths.len(),
+                app.logbook.total_adif_records,
             ),
             Style::default()
                 .fg(Color::Cyan)
@@ -279,24 +274,45 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_panes(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
+    let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
         .split(area);
 
-    draw_band_activity(f, app, chunks[0]);
-    draw_my_activity(f, app, chunks[1]);
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(cols[1]);
+
+    draw_band_activity(f, app, cols[0]);
+    draw_new_cq(f, app, right_rows[0]);
+    draw_my_activity(f, app, right_rows[1]);
+}
+
+enum BandDisplayRow {
+    Separator(String),
+    Item { vis_idx: usize, real_idx: usize },
+}
+
+fn format_batch_time(raw: &str) -> String {
+    if raw.len() == 6 {
+        format!("{}:{}:{}", &raw[0..2], &raw[2..4], &raw[4..6])
+    } else if raw.len() == 4 {
+        format!("{}:{}", &raw[0..2], &raw[2..4])
+    } else {
+        raw.to_string()
+    }
 }
 
 fn draw_band_activity(f: &mut Frame, app: &mut App, area: Rect) {
     let active = app.active_pane == Pane::BandActivity;
     let indices = app.filtered_band_indices();
-    let total = indices.len();
+    let total_items = indices.len();
 
     let title = format!(
         " Band Activity ({}){} ",
-        total,
-        if !app.band_follow && total > 0 {
+        total_items,
+        if !app.band_follow && total_items > 0 {
             " [PAUSED]"
         } else {
             ""
@@ -324,24 +340,135 @@ fn draw_band_activity(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     app.band_list_area = inner;
 
+    // Build display rows with a horizontal separator between each 15-second decode batch
+    let mut display_rows: Vec<BandDisplayRow> = Vec::with_capacity(total_items + 32);
+    let mut selected_display_row: Option<usize> = None;
+    let selected_vis = if total_items == 0 {
+        None
+    } else {
+        Some(app.band_cursor.min(total_items - 1))
+    };
+
+    let mut prev_time: Option<&str> = None;
+    for (vis_idx, &real_idx) in indices.iter().enumerate() {
+        let item = &app.band_activity[real_idx];
+        if let Some(pt) = prev_time {
+            if pt != item.time.as_str() {
+                display_rows.push(BandDisplayRow::Separator(item.time.clone()));
+            }
+        }
+        prev_time = Some(item.time.as_str());
+        if selected_vis == Some(vis_idx) {
+            selected_display_row = Some(display_rows.len());
+        }
+        display_rows.push(BandDisplayRow::Item { vis_idx, real_idx });
+    }
+
+    let total_rows = display_rows.len();
+    let visible_rows = inner.height as usize;
+    let offset = compute_scroll_offset(
+        total_rows,
+        selected_display_row,
+        app.band_scroll_offset,
+        visible_rows,
+    );
+    app.band_scroll_offset = offset;
+
+    // Record screen-row -> filtered item index map for accurate mouse clicks
+    app.band_visible_rows.clear();
+    for row_idx in offset..(offset + visible_rows).min(total_rows) {
+        match display_rows[row_idx] {
+            BandDisplayRow::Item { vis_idx, .. } => app.band_visible_rows.push(Some(vis_idx)),
+            BandDisplayRow::Separator(_) => app.band_visible_rows.push(None),
+        }
+    }
+
+    let sep_width = inner.width.saturating_sub(14) as usize;
+    let left_dash = "─".repeat(sep_width.min(6));
+    let right_dash = "─".repeat(sep_width.saturating_sub(left_dash.chars().count()).min(40));
+
+    let items: Vec<ListItem> = display_rows
+        .iter()
+        .map(|row| match row {
+            BandDisplayRow::Separator(ts) => {
+                let label = format!(" {left_dash} {} {right_dash}", format_batch_time(ts));
+                ListItem::new(Line::from(Span::styled(
+                    label,
+                    Style::default().fg(Color::DarkGray),
+                )))
+            }
+            BandDisplayRow::Item { vis_idx, real_idx } => {
+                let item = &app.band_activity[*real_idx];
+                let is_sel = active && selected_vis == Some(*vis_idx);
+                render_activity_item(item, is_sel, true, false)
+            }
+        })
+        .collect();
+
+    let list = List::new(items).block(block);
+    let mut state = ListState::default()
+        .with_selected(selected_display_row)
+        .with_offset(offset);
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_new_cq(f: &mut Frame, app: &mut App, area: Rect) {
+    let active = app.active_pane == Pane::NewCq;
+    let total = app.new_cq.len();
+
+    let band_label = if app.status.band.is_empty() {
+        "--"
+    } else {
+        &app.status.band
+    };
+    let title = format!(
+        " New CQ [{band_label} {}] ({total}){} ",
+        app.effective_mode(),
+        if !app.cq_follow && total > 0 {
+            " [PAUSED]"
+        } else {
+            ""
+        }
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(if active { Color::LightGreen } else { Color::Green })
+                .add_modifier(if active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ))
+        .border_style(Style::default().fg(if active {
+            Color::LightGreen
+        } else {
+            Color::DarkGray
+        }));
+
+    let inner = block.inner(area);
+    app.cq_list_area = inner;
+
     let visible_rows = inner.height as usize;
     let selected = if total == 0 {
         None
     } else {
-        Some(app.band_cursor.min(total - 1))
+        Some(app.cq_cursor.min(total - 1))
     };
 
-    // Compute scroll offset matching ratatui's ListState viewport behavior
-    let offset = compute_scroll_offset(total, selected, app.band_scroll_offset, visible_rows);
-    app.band_scroll_offset = offset;
+    let offset = compute_scroll_offset(total, selected, app.cq_scroll_offset, visible_rows);
+    app.cq_scroll_offset = offset;
 
-    let items: Vec<ListItem> = indices
+    let items: Vec<ListItem> = app
+        .new_cq
         .iter()
         .enumerate()
-        .map(|(vis_idx, &real_idx)| {
-            let item = &app.band_activity[real_idx];
+        .map(|(vis_idx, item)| {
             let is_sel = active && selected == Some(vis_idx);
-            render_activity_item(item, is_sel, true)
+            render_activity_item(item, is_sel, false, true)
         })
         .collect();
 
@@ -403,7 +530,7 @@ fn draw_my_activity(f: &mut Frame, app: &mut App, area: Rect) {
         .enumerate()
         .map(|(vis_idx, item)| {
             let is_sel = active && selected == Some(vis_idx);
-            render_activity_item(item, is_sel, false)
+            render_activity_item(item, is_sel, false, false)
         })
         .collect();
 
@@ -435,11 +562,20 @@ fn compute_scroll_offset(
     offset.min(max_offset)
 }
 
-fn render_activity_item(item: &ActivityItem, is_selected: bool, show_dt: bool) -> ListItem<'static> {
+fn render_activity_item(
+    item: &ActivityItem,
+    is_selected: bool,
+    show_dt: bool,
+    is_new_cq_pane: bool,
+) -> ListItem<'static> {
     let base_style = if is_selected {
         Style::default()
             .fg(Color::Black)
-            .bg(Color::LightCyan)
+            .bg(if is_new_cq_pane {
+                Color::LightGreen
+            } else {
+                Color::LightCyan
+            })
             .add_modifier(Modifier::BOLD)
     } else if item.is_tx() {
         Style::default()
@@ -450,15 +586,23 @@ fn render_activity_item(item: &ActivityItem, is_selected: bool, show_dt: bool) -
             .fg(Color::White)
             .bg(Color::Red)
             .add_modifier(Modifier::BOLD)
-    } else if item.is_cq && !item.b4_band {
+    } else if is_new_cq_pane {
+        if !item.b4_any {
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green)
+        }
+    } else if item.is_cq && !item.b4_band_mode {
         Style::default()
             .fg(Color::LightGreen)
             .add_modifier(Modifier::BOLD)
-    } else if item.is_cq && item.b4_band {
+    } else if item.is_cq && item.b4_band_mode {
         Style::default().fg(Color::DarkGray)
     } else if item.is_dx {
         Style::default().fg(Color::Cyan)
-    } else if item.b4_band {
+    } else if item.b4_band_mode {
         Style::default().fg(Color::DarkGray)
     } else {
         Style::default().fg(Color::White)
@@ -477,7 +621,13 @@ fn render_activity_item(item: &ActivityItem, is_selected: bool, show_dt: bool) -
             if let Some(ref cty) = item.country {
                 extra.push_str(&format!("  [{cty}]"));
             }
-            if item.b4_band {
+            if is_new_cq_pane {
+                if !item.b4_any {
+                    extra.push_str(" NEW");
+                } else {
+                    extra.push_str(" b4*");
+                }
+            } else if item.b4_band_mode {
                 extra.push_str(" B4");
             } else if item.b4_any {
                 extra.push_str(" b4*");
@@ -487,21 +637,18 @@ fn render_activity_item(item: &ActivityItem, is_selected: bool, show_dt: bool) -
             }
             if show_dt {
                 format!(
-                    "{prefix}{} {:>3} {:>4.1} {:>4} {:<24}{}",
+                    "{prefix}{} {:>3} {:>4.1} {:>4} {:<22}{}",
                     item.time, snr, dt, item.df, item.message, extra
                 )
             } else {
                 format!(
-                    "{prefix}{} {:>3} {:>4} {:<22}{}",
+                    "{prefix}{} {:>3} {:>4} {:<21}{}",
                     item.time, snr, item.df, item.message, extra
                 )
             }
         }
         ActivityKind::Tx => {
-            format!(
-                "{prefix}{}  TX {:>4} {}",
-                item.time, item.df, item.message
-            )
+            format!("{prefix}{}  TX {:>4} {}", item.time, item.df, item.message)
         }
     };
 
@@ -569,7 +716,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new(Span::styled(label, style)), cell);
     }
 
-    // Keybind / toast row
     let hint_line = if let Some(ref toast) = app.toast {
         let style = if toast.is_error {
             Style::default()
@@ -586,13 +732,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!(" {} ", toast.text), style),
             Span::raw("  "),
             Span::styled(
-                "[Enter]Reply [Space/Esc]Halt [c]CQ [e]Tx [a]ClearFreq [b]Band [?]Help",
+                "[Tab]Pane [Enter]Reply [Space]Halt [b]Band/Freq [A]AddADIF [x/X]Clear [?]Help",
                 Style::default().fg(Color::DarkGray),
             ),
         ])
     } else {
         Line::from(Span::styled(
-            " [Tab/h/l]Pane [j/k]Move [Enter/DblClick]Reply [Space/Esc]HaltTx [c]CQ [e]EnableTx [t]Even/Odd [f]Hold [a]AutoDF [1-6]Tx [b]Band [w/L]Log [Q]CQOnly [B]NoB4 [/]Find [?]Help",
+            " [Tab/h/l]Pane [j/k]Move [Enter]Reply [Space]Halt [c]CQ [e]Tx [t]Even/Odd [f]Hold [a]AutoDF [b]Band/Freq [A]AddADIF [x]ClrPane [X]ClrAll [w]Log [?]Help",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -602,15 +748,69 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
     match modal {
-        Modal::BandPicker { selected } => {
-            let area = centered_rect(42, 60, f.area());
+        Modal::BandPicker {
+            selected,
+            freq_input,
+        } => {
+            let area = centered_rect(50, 68, f.area());
             f.render_widget(Clear, area);
+
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Band / Manual Frequency (Type freq or ↑↓ pick, Enter=QSY) ");
+            let inner = outer.inner(area);
+            f.render_widget(outer, area);
+
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(4)])
+                .split(inner);
+
+            // Manual frequency input bar
+            let preview_span = if freq_input.is_empty() {
+                Span::styled(
+                    " (e.g. 14.074 / 7074 / 14074000)",
+                    Style::default().fg(Color::DarkGray),
+                )
+            } else if let Some(hz) = parse_frequency_input(freq_input) {
+                Span::styled(
+                    format!("  -> {:.4} MHz", hz as f64 / 1_000_000.0),
+                    Style::default()
+                        .fg(Color::LightGreen)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled("  (invalid freq)", Style::default().fg(Color::Red))
+            };
+
+            let input_line = Line::from(vec![
+                Span::styled(" Freq: ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("{freq_input}_"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                preview_span,
+            ]);
+            let input_block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if freq_input.is_empty() {
+                    Color::DarkGray
+                } else {
+                    Color::Yellow
+                }))
+                .title(" Manual Freq ");
+            f.render_widget(Paragraph::new(input_line).block(input_block), parts[0]);
+
+            // Preset bands list
             let items: Vec<ListItem> = app
                 .bands
                 .iter()
                 .enumerate()
                 .map(|(i, b)| {
-                    let style = if i == *selected {
+                    let style = if freq_input.is_empty() && i == *selected {
                         Style::default()
                             .fg(Color::Black)
                             .bg(Color::Cyan)
@@ -630,13 +830,17 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 })
                 .collect();
 
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(" Select Band (Enter=Switch, Esc=Cancel) ");
-            let list = List::new(items).block(block);
-            let mut st = ListState::default().with_selected(Some(*selected));
-            f.render_stateful_widget(list, area, &mut st);
+            let list_block = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(" Preset Bands ");
+            let list = List::new(items).block(list_block);
+            let mut st = ListState::default().with_selected(if app.bands.is_empty() {
+                None
+            } else {
+                Some((*selected).min(app.bands.len() - 1))
+            });
+            f.render_stateful_widget(list, parts[1], &mut st);
         }
         Modal::LogPrompt(p) => {
             let area = centered_rect(54, 34, f.area());
@@ -655,14 +859,8 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                     Span::raw("    Grid: "),
                     Span::styled(&p.grid, Style::default().fg(Color::Cyan)),
                 ]),
-                Line::from(format!(
-                    "  Mode: {}    Freq: {:.4} MHz",
-                    p.mode, freq_mhz
-                )),
-                Line::from(format!(
-                    "  Sent: {}    Rcvd: {}",
-                    p.rpt_sent, p.rpt_rcvd
-                )),
+                Line::from(format!("  Mode: {}    Freq: {:.4} MHz", p.mode, freq_mhz)),
+                Line::from(format!("  Sent: {}    Rcvd: {}", p.rpt_sent, p.rpt_rcvd)),
                 Line::from(""),
                 Line::from(Span::styled(
                     "  [Enter / y] Log QSO      [Esc / n] Cancel",
@@ -703,6 +901,52 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 .title(format!(" Edit Tx{slot} Message "));
             f.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Modal::AddAdif { input } => {
+            let area = centered_rect(66, 46, f.area());
+            f.render_widget(Clear, area);
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "  Loaded ADIF logs ({} files, {} QSOs):",
+                        app.logbook.loaded_adif_paths.len(),
+                        app.logbook.total_adif_records
+                    ),
+                    Style::default().fg(Color::Cyan),
+                )),
+            ];
+            for p in app.logbook.loaded_adif_paths.iter().take(6) {
+                lines.push(Line::from(Span::styled(
+                    format!("   • {}", p.display()),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::raw("  Path: "),
+                Span::styled(
+                    format!("{input}_"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  [Enter] Load extra ADIF file (supports ~/)    [Esc] Cancel",
+                Style::default().fg(Color::DarkGray),
+            )));
+
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::LightGreen))
+                .title(" Add Extra ADIF Log ");
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         Modal::Search { input } => {
             let area = centered_rect(52, 22, f.area());
             f.render_widget(Clear, area);
@@ -730,45 +974,43 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             f.render_widget(Paragraph::new(lines).block(block), area);
         }
         Modal::Help => {
-            let area = centered_rect(68, 76, f.area());
+            let area = centered_rect(72, 82, f.area());
             f.render_widget(Clear, area);
             let help_lines = vec![
                 Line::from(Span::styled(
-                    " Navigation & Selection",
+                    " Navigation & Panes",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Tab / h / l / ← / →   Switch between Band Activity & My Activity"),
+                Line::from("  Tab / Shift+Tab       Cycle Band Activity -> New CQ -> My Activity"),
+                Line::from("  h / l / ← / →         Jump Left (Band) / Right (New CQ / My Activity)"),
                 Line::from("  j / k / ↑ / ↓         Move cursor (auto-pauses scroll when up)"),
-                Line::from("  PgUp / PgDn / g / G   Page scroll / Jump top / Jump bottom (resume follow)"),
+                Line::from("  PgUp / PgDn / g / G   Page scroll / Top / Bottom (resume follow)"),
                 Line::from("  Mouse Click / DblClk  Select row / Double-click to Reply immediately"),
                 Line::from(""),
                 Line::from(Span::styled(
                     " QSO & Transmit Controls",
                     Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Enter                 Reply to selected decoded message & Enable TX"),
-                Line::from("  Shift+Enter / r       Reply with Shift modifier (follow TX freq)"),
+                Line::from("  Enter                 Reply (moves Rx DF; keeps Tx DF if Hold is ON)"),
+                Line::from("  Shift+Enter / r       Reply with Shift (keeps Rx DF; forces Tx DF to target)"),
                 Line::from("  Space / Esc           Halt TX immediately"),
                 Line::from("  e                     Toggle Enable TX"),
                 Line::from("  c                     Call CQ (select Tx6 & Enable TX)"),
                 Line::from("  1..6 / Shift+1..6     Select Tx1..Tx6 (Shift = switch immediately)"),
                 Line::from("  E / C                 Edit Tx5 (Free Text) / Edit Tx6 (CQ Text)"),
-                Line::from("  t                     Toggle Tx Even / Odd period"),
-                Line::from("  f                     Toggle Hold Tx Freq"),
+                Line::from("  t / f                 Toggle Tx Even/Odd  /  Toggle Hold Tx Freq"),
                 Line::from("  a                     Auto-pick cleanest TX DF from recent activity"),
                 Line::from("  [ / ]  ({ / })        Nudge TX DF by ±50 Hz (±10 Hz)"),
-                Line::from("  u                     Toggle Tune"),
-                Line::from("  b                     Open Band Picker"),
-                Line::from("  w / L                 Log current QSO"),
+                Line::from("  b                     Band Picker & Manual Frequency entry (MHz/kHz/Hz)"),
+                Line::from("  u / w (or L)          Toggle Tune  /  Log current QSO"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " Filters & View",
+                    " Logs, Filters & Clearing",
                     Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Q                     Toggle CQ-Only filter in Band Activity"),
-                Line::from("  B                     Toggle Hide B4 (already worked on this band)"),
-                Line::from("  /                     Search filter by callsign / country / text"),
-                Line::from("  x                     Clear activity windows"),
+                Line::from("  A                     Add extra ADIF log file (updates B4 & New CQ)"),
+                Line::from("  x / X                 Clear focused pane only  /  Clear ALL panes"),
+                Line::from("  Q / B / /             CQ-Only / Hide B4 (same band+mode) / Search"),
                 Line::from("  ? / q / Ctrl+C        Toggle Help / Quit TUI (keeps WSJT-X running)"),
             ];
             let block = Block::default()

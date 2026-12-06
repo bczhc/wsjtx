@@ -114,9 +114,23 @@ void ControlServer::recordAndBroadcast (QJsonObject const& msg)
   broadcast (msg);
 }
 
-void ControlServer::clearHistory ()
+void ControlServer::clearHistory (int window)
 {
-  m_history.clear ();
+  if (window == 2)
+    {
+      m_history.clear ();
+      return;
+    }
+  auto const drop_type = (window == 0) ? QStringLiteral ("decode") : QStringLiteral ("tx");
+  std::deque<QJsonObject> kept;
+  for (auto const& item : m_history)
+    {
+      if (item.value (QStringLiteral ("type")).toString () != drop_type)
+        {
+          kept.push_back (item);
+        }
+    }
+  m_history = std::move (kept);
 }
 
 void ControlServer::replayHistory (QLocalSocket * client)

@@ -24,7 +24,7 @@ public:
 
   void broadcast (QJsonObject const& msg);
   void recordAndBroadcast (QJsonObject const& msg);
-  void clearHistory ();
+  void clearHistory (int window = 2);
   void sendToClient (QLocalSocket * client, QJsonObject const& msg);
   void replayHistory (QLocalSocket * client);
 
