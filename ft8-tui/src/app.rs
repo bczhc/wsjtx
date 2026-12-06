@@ -188,6 +188,7 @@ pub struct App {
     pub hide_b4: bool,
     pub search_query: String,
     pub search_focused: bool,
+    pub last_tx_power: String,
 
     pub modal: Option<Modal>,
     pub toast: Option<Toast>,
@@ -248,6 +249,7 @@ impl App {
             hide_b4: false,
             search_query: String::new(),
             search_focused: false,
+            last_tx_power: String::new(),
             modal: None,
             toast: None,
             should_quit: false,
@@ -409,6 +411,9 @@ impl App {
                     || (st.my_grid != self.status.my_grid && !st.my_grid.is_empty())
                     || (st.my_call != self.status.my_call && !st.my_call.is_empty());
                 let log_closed = !st.log_prompt_open && self.status.log_prompt_open;
+                if self.last_tx_power.is_empty() && !st.tx_power.is_empty() {
+                    self.last_tx_power = st.tx_power.clone();
+                }
                 self.status = st;
                 if meta_changed {
                     self.recompute_flags();
@@ -424,8 +429,11 @@ impl App {
             ServerEvent::Tx(t) => {
                 self.push_tx(t);
             }
-            ServerEvent::LogPrompt(p) => {
+            ServerEvent::LogPrompt(mut p) => {
                 self.search_focused = false;
+                if p.tx_power.is_empty() && !self.last_tx_power.is_empty() {
+                    p.tx_power = self.last_tx_power.clone();
+                }
                 self.modal = Some(Modal::LogPrompt(LogForm::from_prompt(p)));
             }
             ServerEvent::QsoLogged(q) => {

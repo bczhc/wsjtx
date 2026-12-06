@@ -328,6 +328,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             if app.status.dx_call.is_empty() && !app.status.log_prompt_open {
                 app.set_toast("No active DX call to log", true);
             } else {
+                let pwr = if !app.last_tx_power.is_empty() {
+                    app.last_tx_power.clone()
+                } else {
+                    app.status.tx_power.clone()
+                };
                 app.modal = Some(Modal::LogPrompt(LogForm::from_prompt(
                     crate::protocol::LogPromptPayload {
                         call: app.status.dx_call.clone(),
@@ -336,7 +341,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                         freq: app.status.dial_freq + app.status.tx_df as u64,
                         rpt_sent: app.status.report.clone(),
                         rpt_rcvd: String::new(),
-                        tx_power: app.status.tx_power.clone(),
+                        tx_power: pwr,
                     },
                 )));
             }
@@ -524,6 +529,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
                 let rcvd = form.rpt_rcvd.trim().to_string();
                 let pwr = form.tx_power.trim().to_string();
                 let comments = form.comments.trim().to_string();
+                app.last_tx_power = pwr.clone();
                 app.send(ClientCommand::LogQso {
                     action: "accept".to_string(),
                     call: Some(call.clone()),

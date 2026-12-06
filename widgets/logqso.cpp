@@ -386,6 +386,8 @@ void LogQSO::applyOverrides(QString const* call, QString const* grid,
       auto const pwr = txPower->trimmed ();
       ui->txPower->setText (pwr);
       m_txPower = pwr;
+      ui->cbTxPower->setChecked (!pwr.isEmpty ());
+      storeSettings ();
     }
   if (comments)
     {
