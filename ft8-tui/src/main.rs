@@ -1,3 +1,4 @@
+mod adif_store;
 mod app;
 mod client;
 mod logbook;
@@ -23,7 +24,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::app::{App, LogForm, Modal};
+use crate::app::{App, EditRecordForm, LogForm, Modal};
 use crate::protocol::ClientCommand;
 
 #[derive(Parser, Debug)]
@@ -316,11 +317,14 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         // Band picker & manual frequency
         KeyCode::Char('b') => app.open_band_picker(),
 
-        // Add extra ADIF log dynamically
+        // Add extra ADIF log dynamically & View/Edit all logs
         KeyCode::Char('A') => {
             app.modal = Some(Modal::AddAdif {
                 input: String::new(),
             });
+        }
+        KeyCode::Char('v') | KeyCode::Char('o') => {
+            app.open_logbook_viewer();
         }
 
         // Log QSO, Tune
@@ -565,6 +569,231 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             }
             _ => {}
         },
+        Modal::Logbook(mut state) => {
+            // Sub-mode 1: editing a selected ADIF record
+            if let Some(mut form) = state.editing.take() {
+                match key.code {
+                    KeyCode::Tab | KeyCode::Down => {
+                        form.field = (form.field + 1) % 11;
+                        state.editing = Some(form);
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        form.field = (form.field + 10) % 11;
+                        state.editing = Some(form);
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        form.active_field_mut().clear();
+                        state.editing = Some(form);
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        // Cancel edit back to list
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    KeyCode::Esc => {
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    KeyCode::Backspace => {
+                        form.active_field_mut().pop();
+                        state.editing = Some(form);
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        let fidx = form.field;
+                        let target = form.active_field_mut();
+                        if fidx == 0 || fidx == 1 || fidx == 3 {
+                            target.push(ch.to_ascii_uppercase());
+                        } else {
+                            target.push(ch);
+                        }
+                        state.editing = Some(form);
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    KeyCode::Enter => {
+                        let call = form.call.trim().to_ascii_uppercase();
+                        let grid = form.grid.trim().to_ascii_uppercase();
+                        let band = form.band.trim().to_ascii_lowercase();
+                        let mode = form.mode.trim().to_ascii_uppercase();
+                        let freq = form.freq.trim().to_string();
+                        let sent = form.rst_sent.trim().to_string();
+                        let rcvd = form.rst_rcvd.trim().to_string();
+                        let pwr = form.tx_pwr.trim().to_string();
+                        let date = form.date.trim().to_string();
+                        let time = form.time.trim().to_string();
+                        let comment = form.comment.trim().to_string();
+
+                        let save_res = if let Some(doc) = state.docs.get_mut(form.doc_idx) {
+                            if let Some(rec) = doc.records.get_mut(form.rec_idx) {
+                                rec.set("call", &call);
+                                rec.set("gridsquare", &grid);
+                                rec.set("band", &band);
+                                rec.set("mode", &mode);
+                                rec.set("freq", &freq);
+                                rec.set("rst_sent", &sent);
+                                rec.set("rst_rcvd", &rcvd);
+                                rec.set("tx_pwr", &pwr);
+                                rec.set("qso_date", &date);
+                                rec.set("time_on", &time);
+                                rec.set("comment", &comment);
+                                doc.save_atomic()
+                            } else {
+                                Err("Record index out of range".to_string())
+                            }
+                        } else {
+                            Err("Document index out of range".to_string())
+                        };
+
+                        match save_res {
+                            Ok(()) => {
+                                state.rebuild_entries();
+                                app.reload_logbook_from_disk();
+                                app.set_toast(
+                                    format!("Saved {call} to {}", form.file_name),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                app.set_toast(e, true);
+                                state.editing = Some(form);
+                            }
+                        }
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                    _ => {
+                        state.editing = Some(form);
+                        app.modal = Some(Modal::Logbook(state));
+                    }
+                }
+                return;
+            }
+
+            // Sub-mode 2: delete confirmation
+            if state.confirm_delete {
+                state.confirm_delete = false;
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    if let Some(entry) = state.selected_entry().cloned() {
+                        let res = if let Some(doc) = state.docs.get_mut(entry.doc_idx) {
+                            if entry.rec_idx < doc.records.len() {
+                                doc.records.remove(entry.rec_idx);
+                                doc.save_atomic()
+                            } else {
+                                Err("Record index out of range".to_string())
+                            }
+                        } else {
+                            Err("Document index out of range".to_string())
+                        };
+                        match res {
+                            Ok(()) => {
+                                state.rebuild_entries();
+                                app.reload_logbook_from_disk();
+                                app.set_toast(
+                                    format!("Deleted {} from {}", entry.call, entry.file_name),
+                                    false,
+                                );
+                            }
+                            Err(e) => app.set_toast(e, true),
+                        }
+                    }
+                }
+                app.modal = Some(Modal::Logbook(state));
+                return;
+            }
+
+            // Sub-mode 3: inline search inside Logbook Viewer
+            if state.search_focused {
+                if is_ctrl_slash(&key) {
+                    state.search.clear();
+                    state.search_focused = false;
+                    state.clamp_selection();
+                    app.modal = Some(Modal::Logbook(state));
+                    return;
+                }
+                match key.code {
+                    KeyCode::Enter | KeyCode::Esc => state.search_focused = false,
+                    KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.search_focused = false;
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.search.clear();
+                        state.clamp_selection();
+                    }
+                    KeyCode::Backspace => {
+                        state.search.pop();
+                        state.clamp_selection();
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.search.push(ch);
+                        state.clamp_selection();
+                    }
+                    _ => {}
+                }
+                app.modal = Some(Modal::Logbook(state));
+                return;
+            }
+
+            if is_ctrl_slash(&key) {
+                state.search.clear();
+                state.clamp_selection();
+                app.modal = Some(Modal::Logbook(state));
+                return;
+            }
+
+            let len = state.filtered_indices().len();
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                    app.modal = None;
+                }
+                KeyCode::Char('/') => {
+                    state.search_focused = true;
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.selected = state.selected.saturating_sub(10);
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if len > 0 {
+                        state.selected = (state.selected + 10).min(len - 1);
+                    }
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if len > 0 {
+                        state.selected = (state.selected + 1).min(len - 1);
+                    }
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.selected = state.selected.saturating_sub(1);
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    state.selected = 0;
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    state.selected = len.saturating_sub(1);
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::Enter | KeyCode::Char('e') => {
+                    if let Some(entry) = state.selected_entry() {
+                        state.editing = Some(EditRecordForm::from_entry(entry));
+                    }
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                KeyCode::Char('d') => {
+                    if state.selected_entry().is_some() {
+                        state.confirm_delete = true;
+                    }
+                    app.modal = Some(Modal::Logbook(state));
+                }
+                _ => {
+                    app.modal = Some(Modal::Logbook(state));
+                }
+            }
+        }
         Modal::EditTx { slot, mut input } => match key.code {
             KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => app.modal = None,
             KeyCode::Esc => app.modal = None,

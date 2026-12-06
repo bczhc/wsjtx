@@ -6,6 +6,7 @@ use chrono::{Timelike, Utc};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
+use crate::adif_store::AdifDocument;
 use crate::client::ClientEvent;
 use crate::logbook::{
     distance_km_and_azimuth, extract_calling, extract_grid, extract_tx_call, grid_to_latlon,
@@ -138,9 +139,179 @@ pub enum DragTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct LogEntryItem {
+    pub doc_idx: usize,
+    pub rec_idx: usize,
+    pub file_name: String,
+    pub date: String,
+    pub time: String,
+    pub call: String,
+    pub grid: String,
+    pub band: String,
+    pub mode: String,
+    pub freq: String,
+    pub rst_sent: String,
+    pub rst_rcvd: String,
+    pub tx_pwr: String,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditRecordForm {
+    pub doc_idx: usize,
+    pub rec_idx: usize,
+    pub file_name: String,
+    pub call: String,
+    pub grid: String,
+    pub band: String,
+    pub mode: String,
+    pub freq: String,
+    pub rst_sent: String,
+    pub rst_rcvd: String,
+    pub tx_pwr: String,
+    pub date: String,
+    pub time: String,
+    pub comment: String,
+    /// 0=Call, 1=Grid, 2=Band, 3=Mode, 4=Freq, 5=Sent, 6=Rcvd, 7=Pwr, 8=Date, 9=Time, 10=Comment
+    pub field: usize,
+}
+
+impl EditRecordForm {
+    pub fn from_entry(e: &LogEntryItem) -> Self {
+        Self {
+            doc_idx: e.doc_idx,
+            rec_idx: e.rec_idx,
+            file_name: e.file_name.clone(),
+            call: e.call.clone(),
+            grid: e.grid.clone(),
+            band: e.band.clone(),
+            mode: e.mode.clone(),
+            freq: e.freq.clone(),
+            rst_sent: e.rst_sent.clone(),
+            rst_rcvd: e.rst_rcvd.clone(),
+            tx_pwr: e.tx_pwr.clone(),
+            date: e.date.clone(),
+            time: e.time.clone(),
+            comment: e.comment.clone(),
+            field: 1, // default to Grid
+        }
+    }
+
+    pub fn active_field_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.call,
+            1 => &mut self.grid,
+            2 => &mut self.band,
+            3 => &mut self.mode,
+            4 => &mut self.freq,
+            5 => &mut self.rst_sent,
+            6 => &mut self.rst_rcvd,
+            7 => &mut self.tx_pwr,
+            8 => &mut self.date,
+            9 => &mut self.time,
+            _ => &mut self.comment,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LogbookViewState {
+    pub docs: Vec<AdifDocument>,
+    pub entries: Vec<LogEntryItem>,
+    pub selected: usize,
+    pub scroll_offset: usize,
+    pub search: String,
+    pub search_focused: bool,
+    pub editing: Option<EditRecordForm>,
+    pub confirm_delete: bool,
+}
+
+impl LogbookViewState {
+    pub fn rebuild_entries(&mut self) {
+        self.entries.clear();
+        for (doc_idx, doc) in self.docs.iter().enumerate() {
+            let file_name = doc
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("log.adi")
+                .to_string();
+            for (rec_idx, rec) in doc.records.iter().enumerate() {
+                self.entries.push(LogEntryItem {
+                    doc_idx,
+                    rec_idx,
+                    file_name: file_name.clone(),
+                    date: rec.date().to_string(),
+                    time: rec.time().to_string(),
+                    call: rec.call().to_string(),
+                    grid: rec.grid().to_string(),
+                    band: rec.band().to_string(),
+                    mode: rec.mode().to_string(),
+                    freq: rec.freq().to_string(),
+                    rst_sent: rec.rst_sent().to_string(),
+                    rst_rcvd: rec.rst_rcvd().to_string(),
+                    tx_pwr: rec.tx_pwr().to_string(),
+                    comment: rec.comment().to_string(),
+                });
+            }
+        }
+        // Sort newest first by (date, time) descending, then doc/rec order descending
+        self.entries.sort_by(|a, b| {
+            b.date
+                .cmp(&a.date)
+                .then_with(|| b.time.cmp(&a.time))
+                .then_with(|| b.rec_idx.cmp(&a.rec_idx))
+        });
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.selected = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.search.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if q.is_empty() {
+                    return true;
+                }
+                e.call.to_ascii_lowercase().contains(&q)
+                    || e.grid.to_ascii_lowercase().contains(&q)
+                    || e.band.to_ascii_lowercase().contains(&q)
+                    || e.mode.to_ascii_lowercase().contains(&q)
+                    || e.date.to_ascii_lowercase().contains(&q)
+                    || e.comment.to_ascii_lowercase().contains(&q)
+                    || e.file_name.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.selected = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&LogEntryItem> {
+        let indices = self.filtered_indices();
+        let real = *indices.get(self.selected)?;
+        self.entries.get(real)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Modal {
     BandPicker { selected: usize, freq_input: String },
     LogPrompt(LogForm),
+    Logbook(LogbookViewState),
     EditTx { slot: u8, input: String },
     AddAdif { input: String },
     Help,
@@ -636,9 +807,9 @@ impl App {
         if self.new_cq.len() > MAX_NEW_CQ {
             self.new_cq.truncate(MAX_NEW_CQ);
         }
-        if self.cq_follow {
-            self.cq_cursor = 0;
-        }
+        // Never stay paused on Call Roster: always snap to newest (0s) at top on arrival
+        self.cq_cursor = 0;
+        self.cq_follow = true;
     }
 
     pub fn rebuild_new_cq(&mut self) {
@@ -1140,6 +1311,38 @@ impl App {
             self.set_toast(format!("Invalid frequency: {raw}"), true);
             false
         }
+    }
+
+    pub fn reload_logbook_from_disk(&mut self) {
+        self.logbook.reload_all_adif();
+        self.recompute_flags();
+        self.rebuild_new_cq();
+    }
+
+    pub fn open_logbook_viewer(&mut self) {
+        let mut docs = Vec::new();
+        for path in &self.logbook.loaded_adif_paths {
+            if let Ok(doc) = AdifDocument::load(path) {
+                docs.push(doc);
+            }
+        }
+        if docs.is_empty() {
+            self.set_toast("No ADIF log files loaded yet (press A to add one)", true);
+            return;
+        }
+        let mut state = LogbookViewState {
+            docs,
+            entries: Vec::new(),
+            selected: 0,
+            scroll_offset: 0,
+            search: String::new(),
+            search_focused: false,
+            editing: None,
+            confirm_delete: false,
+        };
+        state.rebuild_entries();
+        self.search_focused = false;
+        self.modal = Some(Modal::Logbook(state));
     }
 
     pub fn open_edit_tx(&mut self, slot: u8) {

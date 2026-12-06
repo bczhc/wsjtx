@@ -40,6 +40,25 @@ impl Logbook {
         Ok(added)
     }
 
+    pub fn reload_all_adif(&mut self) {
+        let paths = self.loaded_adif_paths.clone();
+        self.worked_calls.clear();
+        self.worked_call_band.clear();
+        self.worked_call_band_mode.clear();
+        self.worked_grid_band_mode.clear();
+        self.worked_dxcc_band_mode.clear();
+        self.worked_records.clear();
+        self.seen_qsos.clear();
+        self.total_adif_records = 0;
+        self.ft8_qso_count = 0;
+        for path in &paths {
+            if let Ok(content) = fs::read_to_string(path) {
+                self.parse_adif_str(&content);
+            }
+        }
+        self.rebuild_worked_dxcc();
+    }
+
     pub fn parse_adif_str(&mut self, content: &str) -> usize {
         let body = if let Some(idx) = find_ascii_case_insensitive(content, "<eoh>") {
             &content[idx + 5..]

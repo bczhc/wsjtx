@@ -46,8 +46,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_footer(f, app, root[2]);
     }
 
-    if let Some(modal) = app.modal.clone() {
-        draw_modal(f, app, &modal);
+    if let Some(mut modal) = app.modal.take() {
+        draw_modal(f, app, &mut modal);
+        app.modal = Some(modal);
     }
 }
 
@@ -525,13 +526,8 @@ fn draw_new_cq(f: &mut Frame, app: &mut App, area: Rect) {
         &app.status.band
     };
     let title = format!(
-        " Call Roster · New CQ [{band_label} {}] ({total}){} ",
+        " Call Roster · New CQ [{band_label} {}] ({total}) ",
         app.effective_mode(),
-        if !app.cq_follow && total > 0 {
-            " [PAUSED]"
-        } else {
-            ""
-        }
     );
 
     let block = Block::default()
@@ -1011,7 +1007,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else {
         Line::from(Span::styled(
-            " [h/l]L/R [Tab]Right↕ [j/k]Move [Enter]Reply [Space]Halt [c]CQ [e]Tx [t]Even/Odd [f]Hold [a]AutoDF [b]Band/Freq [A]AddADIF [x]ClrPane [X]ClrAll [w]Log [?]Help",
+            " [h/l]L/R [Tab]Right↕ [j/k]Move [Enter]Reply [Space]Halt [c]CQ [e]Tx [b]Freq [v]AllLogs [A]ADIF [x/X]Clr [w]Log [?]Help",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -1019,7 +1015,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(hint_line), rows[2]);
 }
 
-fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
+fn draw_modal(f: &mut Frame, app: &App, modal: &mut Modal) {
     match modal {
         Modal::BandPicker {
             selected,
@@ -1116,7 +1112,8 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             f.render_stateful_widget(list, parts[1], &mut st);
         }
         Modal::LogPrompt(form) => {
-            let area = centered_rect(60, 52, f.area());
+            // Place Log QSO on the left side so My Activity (bottom-right) stays completely visible!
+            let area = left_pane_popup_rect(app, f.area(), 56, 13);
             f.render_widget(Clear, area);
             let freq_mhz = form.freq as f64 / 1_000_000.0;
 
@@ -1177,6 +1174,9 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 .border_style(Style::default().fg(Color::Yellow))
                 .title(" Log QSO (Editable) ");
             f.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Modal::Logbook(state) => {
+            draw_logbook_modal(f, state);
         }
         Modal::EditTx { slot, input } => {
             let area = centered_rect(56, 22, f.area());
@@ -1282,6 +1282,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 )),
                 Line::from("  x                     Clear ONLY the currently focused pane"),
                 Line::from("  X                     Clear ALL panes (Band + New CQ + My Activity)"),
+                Line::from("  v / o                 Open All Logs Viewer & QSO Editor (edit/delete ADIF)"),
                 Line::from("  A                     Add extra ADIF log file (updates B4 & New CQ)"),
                 Line::from("  Q / B                 CQ-Only  |  Hide B4 (same band+mode)"),
                 Line::from("  /  /  Ctrl+/          Live filter ALL 3 panes (Enter=exit)  |  Clear"),
@@ -1298,6 +1299,271 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 area,
             );
         }
+    }
+}
+
+fn draw_logbook_modal(f: &mut Frame, state: &mut crate::app::LogbookViewState) {
+    let area = centered_rect(94, 88, f.area());
+    f.render_widget(Clear, area);
+
+    let indices = state.filtered_indices();
+    let total = indices.len();
+    let all_total = state.entries.len();
+
+    let title = format!(
+        " Logbook Viewer & Editor ({}/{} QSOs · {} files)  [Enter/e]Edit [d]Del [/]Find [Ctrl+/]Clr [q]Close ",
+        total,
+        all_total,
+        state.docs.len()
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let show_bar = state.search_focused || !state.search.is_empty() || state.confirm_delete;
+    let (bar_area, table_area) = if show_bar && inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(inner);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, inner)
+    };
+
+    if let Some(bar) = bar_area {
+        let line = if state.confirm_delete {
+            let who = state
+                .selected_entry()
+                .map(|e| format!("{} ({} {})", e.call, e.date, e.time))
+                .unwrap_or_default();
+            Line::from(Span::styled(
+                format!(" DELETE {who}?  Press [y] to confirm, any other key to cancel "),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        } else if state.search_focused {
+            Line::from(vec![
+                Span::styled(
+                    " / ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {}_   [Enter]Done  [Ctrl+/]Clear ", state.search),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .bg(Color::Rgb(35, 42, 56))
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    " / ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {}   [/]Edit  [Ctrl+/]Clear ", state.search),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .bg(Color::Rgb(28, 34, 44)),
+                ),
+            ])
+        };
+        f.render_widget(Paragraph::new(line), bar);
+    }
+
+    let selected = if total == 0 {
+        None
+    } else {
+        Some(state.selected.min(total - 1))
+    };
+    let visible_rows = table_area.height.saturating_sub(1) as usize;
+    let offset = compute_scroll_offset(total, selected, state.scroll_offset, visible_rows);
+    state.scroll_offset = offset;
+
+    let header = Row::new(vec![
+        Cell::from("Date"),
+        Cell::from("Time"),
+        Cell::from("Call"),
+        Cell::from("Grid"),
+        Cell::from("Band"),
+        Cell::from("Mode"),
+        Cell::from("Sent"),
+        Cell::from("Rcvd"),
+        Cell::from("Pwr"),
+        Cell::from("Comment"),
+    ])
+    .style(
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Rgb(35, 38, 46))
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let sel_bg = Color::Rgb(42, 54, 72);
+    let rows: Vec<Row> = indices
+        .iter()
+        .enumerate()
+        .map(|(vis_idx, &real_idx)| {
+            let e = &state.entries[real_idx];
+            let is_sel = selected == Some(vis_idx);
+            let date_disp = if e.date.len() == 8 {
+                format!("{}-{}-{}", &e.date[0..4], &e.date[4..6], &e.date[6..8])
+            } else {
+                e.date.clone()
+            };
+            let time_disp = if e.time.len() >= 4 {
+                format!("{}:{}", &e.time[0..2], &e.time[2..4])
+            } else {
+                e.time.clone()
+            };
+            let call_disp = format!("{}{}", if is_sel { "►" } else { " " }, e.call);
+
+            let mut row = Row::new(vec![
+                Cell::from(date_disp).style(Style::default().fg(Color::Gray)),
+                Cell::from(time_disp).style(Style::default().fg(Color::Gray)),
+                Cell::from(call_disp).style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Cell::from(e.grid.clone()).style(Style::default().fg(Color::Cyan)),
+                Cell::from(e.band.clone()).style(Style::default().fg(Color::LightGreen)),
+                Cell::from(e.mode.clone()).style(Style::default().fg(Color::Magenta)),
+                Cell::from(e.rst_sent.clone()).style(Style::default().fg(Color::White)),
+                Cell::from(e.rst_rcvd.clone()).style(Style::default().fg(Color::White)),
+                Cell::from(e.tx_pwr.clone()).style(Style::default().fg(Color::LightCyan)),
+                Cell::from(e.comment.clone()).style(Style::default().fg(Color::Gray)),
+            ]);
+            if is_sel {
+                row = row.style(Style::default().bg(sel_bg).add_modifier(Modifier::BOLD));
+            }
+            row
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(10), // Date
+        Constraint::Length(5),  // Time
+        Constraint::Length(12), // Call
+        Constraint::Length(6),  // Grid
+        Constraint::Length(5),  // Band
+        Constraint::Length(5),  // Mode
+        Constraint::Length(5),  // Sent
+        Constraint::Length(5),  // Rcvd
+        Constraint::Length(5),  // Pwr
+        Constraint::Min(10),    // Comment
+    ];
+
+    let table = Table::new(rows, widths).header(header).column_spacing(1);
+    let mut tstate = TableState::default()
+        .with_selected(selected)
+        .with_offset(offset);
+    f.render_stateful_widget(table, table_area, &mut tstate);
+
+    // Overlay QSO Editor popup when editing a record
+    if let Some(ref form) = state.editing {
+        let edit_area = centered_rect(60, 74, area);
+        f.render_widget(Clear, edit_area);
+
+        let render_field = |idx: usize, label: &str, value: &str| {
+            let active = form.field == idx;
+            let marker = if active { "► " } else { "  " };
+            let label_style = if active {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            let val_style = if active {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .bg(Color::Rgb(42, 54, 72))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let shown = if active {
+                format!(" {value}_ ")
+            } else if value.is_empty() {
+                " (empty) ".to_string()
+            } else {
+                format!(" {value} ")
+            };
+            Line::from(vec![
+                Span::styled(marker, label_style),
+                Span::styled(format!("{label:<10}"), label_style),
+                Span::styled(shown, val_style),
+            ])
+        };
+
+        let lines = vec![
+            Line::from(Span::styled(
+                format!("  File: {}", form.file_name),
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(""),
+            render_field(0, "Call:", &form.call),
+            render_field(1, "Grid:", &form.grid),
+            render_field(2, "Band:", &form.band),
+            render_field(3, "Mode:", &form.mode),
+            render_field(4, "Freq:", &form.freq),
+            render_field(5, "Sent:", &form.rst_sent),
+            render_field(6, "Rcvd:", &form.rst_rcvd),
+            render_field(7, "Pwr:", &form.tx_pwr),
+            render_field(8, "Date:", &form.date),
+            render_field(9, "Time:", &form.time),
+            render_field(10, "Comment:", &form.comment),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  [Tab/↑↓]Field  [Ctrl+U]Clear  [Enter]Save ADIF  [Ctrl+Q/Esc]Cancel",
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ];
+        let edit_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(" Edit ADIF QSO Record ");
+        f.render_widget(Paragraph::new(lines).block(edit_block), edit_area);
+    }
+}
+
+fn left_pane_popup_rect(app: &App, full: Rect, desired_w: u16, desired_h: u16) -> Rect {
+    // Keep completely to the left of right_col_x when there's room, so My Activity is never covered
+    let max_left_w = if app.right_col_x > full.x + 36 {
+        app.right_col_x.saturating_sub(full.x + 2)
+    } else {
+        full.width.saturating_sub(4)
+    };
+    let w = desired_w.min(max_left_w).max(34).min(full.width);
+    let h = desired_h.min(full.height.saturating_sub(4)).max(11);
+    let x = full.x + 1 + max_left_w.saturating_sub(w) / 2;
+    let y = full.y + full.height.saturating_sub(h) / 2;
+    Rect {
+        x: x.min(full.x + full.width.saturating_sub(w)),
+        y,
+        width: w,
+        height: h,
     }
 }
 
