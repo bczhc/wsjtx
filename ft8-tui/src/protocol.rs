@@ -241,6 +241,16 @@ pub enum ClientCommand {
     },
     LogQso {
         action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        grid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rpt_sent: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rpt_rcvd: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comments: Option<String>,
     },
     Tune {
         enabled: bool,

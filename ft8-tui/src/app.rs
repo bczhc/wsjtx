@@ -90,12 +90,49 @@ impl ActivityItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct LogForm {
+    pub call: String,
+    pub grid: String,
+    pub mode: String,
+    pub freq: u64,
+    pub rpt_sent: String,
+    pub rpt_rcvd: String,
+    pub comments: String,
+    /// 0=Call, 1=Grid, 2=Sent, 3=Rcvd, 4=Comments
+    pub field: usize,
+}
+
+impl LogForm {
+    pub fn from_prompt(p: LogPromptPayload) -> Self {
+        Self {
+            call: p.call,
+            grid: p.grid,
+            mode: p.mode,
+            freq: p.freq,
+            rpt_sent: p.rpt_sent,
+            rpt_rcvd: p.rpt_rcvd,
+            comments: String::new(),
+            field: 1, // focus Grid by default since that's most often edited/cleared
+        }
+    }
+
+    pub fn active_field_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.call,
+            1 => &mut self.grid,
+            2 => &mut self.rpt_sent,
+            3 => &mut self.rpt_rcvd,
+            _ => &mut self.comments,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Modal {
     BandPicker { selected: usize, freq_input: String },
-    LogPrompt(LogPromptPayload),
+    LogPrompt(LogForm),
     EditTx { slot: u8, input: String },
     AddAdif { input: String },
-    Search { input: String },
     Help,
 }
 
@@ -141,6 +178,7 @@ pub struct App {
     pub cq_only: bool,
     pub hide_b4: bool,
     pub search_query: String,
+    pub search_focused: bool,
 
     pub modal: Option<Modal>,
     pub toast: Option<Toast>,
@@ -192,6 +230,7 @@ impl App {
             cq_only: false,
             hide_b4: false,
             search_query: String::new(),
+            search_focused: false,
             modal: None,
             toast: None,
             should_quit: false,
@@ -363,7 +402,8 @@ impl App {
                 self.push_tx(t);
             }
             ServerEvent::LogPrompt(p) => {
-                self.modal = Some(Modal::LogPrompt(p));
+                self.search_focused = false;
+                self.modal = Some(Modal::LogPrompt(LogForm::from_prompt(p)));
             }
             ServerEvent::QsoLogged(q) => {
                 self.logbook

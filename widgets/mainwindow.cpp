@@ -9446,9 +9446,13 @@ void MainWindow::processMessage (DecodedText const& message, Qt::KeyboardModifie
   if (Radio::is_callsign (hiscall)
       && (base_call != qso_partner_base_call || base_call != hiscall)) {
     if (qso_partner_base_call != base_call) {
-      // clear the DX grid if the base call of his call is different
-      // from the current DX call
+      // Clear stale QSO state from the previous partner so missing grids/reports never leak
       ui->dxGridEntry->clear ();
+      m_hisGrid.clear ();
+      m_rptSent.clear ();
+      m_rptRcvd.clear ();
+      m_xSent.clear ();
+      m_xRcvd.clear ();
     }
     // his base call different or his call more qualified
     // i.e. compound version of same base call
@@ -9913,7 +9917,9 @@ void MainWindow::lookup()
           } else {
             hisgrid=hisgrid.mid(0,6).toUpper();
           }
-          if(hisgrid.left(4)==hisgrid0.left(4) or (hisgrid0.size()==0)) {
+          // Only refine an already-received 4-char grid to 6-char; never invent a grid
+          // from CALL3.TXT when the station did not transmit one.
+          if(hisgrid0.size() >= 4 && hisgrid.left(4)==hisgrid0.left(4)) {
             ui->dxGridEntry->setText(hisgrid);
           }
           break;
@@ -10488,10 +10494,24 @@ void MainWindow::on_dxCallEntry_textChanged (QString const& call)
     clearDX();
     return;
   }
+  auto const prev_base = Radio::base_callsign (m_hisCall);
+  auto const new_base = Radio::base_callsign (call);
   set_dateTimeQSO (-1);  // reset the QSO start time when DXCall changes
   m_hisCall = call;
-  if(m_QSYMessageCreatorWidget) m_QSYMessageCreatorWidget->getDxBase(QString(Radio::base_callsign(call)));
-  if (!blocked) ui->dxGridEntry->clear();  // conditional because not always useful with highlightDXCall/DXGrid feature
+  if(m_QSYMessageCreatorWidget) m_QSYMessageCreatorWidget->getDxBase(QString(new_base));
+  if (prev_base != new_base)
+    {
+      m_hisGrid.clear ();
+      m_rptSent.clear ();
+      m_rptRcvd.clear ();
+      m_xSent.clear ();
+      m_xRcvd.clear ();
+      ui->dxGridEntry->clear ();
+    }
+  else if (!blocked)
+    {
+      ui->dxGridEntry->clear();
+    }
   if (ui->DX_Call_Button->isChecked() && !(m_mode=="FT8" && SpecOp::HOUND==m_specOp)) ui->DX_Call_Button->click ();
   statusChanged();
   statusUpdate ();
@@ -17937,6 +17957,33 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
             }
           if (m_pendingRemoteLog || m_logDlg->isVisible ())
             {
+              QString call_val, grid_val, sent_val, rcvd_val, comments_val;
+              QString const* p_call = nullptr;
+              QString const* p_grid = nullptr;
+              QString const* p_sent = nullptr;
+              QString const* p_rcvd = nullptr;
+              QString const* p_comments = nullptr;
+              if (cmd.contains (QStringLiteral ("call"))) {
+                call_val = cmd.value (QStringLiteral ("call")).toString ();
+                p_call = &call_val;
+              }
+              if (cmd.contains (QStringLiteral ("grid"))) {
+                grid_val = cmd.value (QStringLiteral ("grid")).toString ();
+                p_grid = &grid_val;
+              }
+              if (cmd.contains (QStringLiteral ("rpt_sent"))) {
+                sent_val = cmd.value (QStringLiteral ("rpt_sent")).toString ();
+                p_sent = &sent_val;
+              }
+              if (cmd.contains (QStringLiteral ("rpt_rcvd"))) {
+                rcvd_val = cmd.value (QStringLiteral ("rpt_rcvd")).toString ();
+                p_rcvd = &rcvd_val;
+              }
+              if (cmd.contains (QStringLiteral ("comments"))) {
+                comments_val = cmd.value (QStringLiteral ("comments")).toString ();
+                p_comments = &comments_val;
+              }
+              m_logDlg->applyOverrides (p_call, p_grid, p_sent, p_rcvd, p_comments);
               m_pendingRemoteLog = false;
               m_logDlg->accept ();
             }

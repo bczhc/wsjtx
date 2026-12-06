@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::app::{App, Modal};
+use crate::app::{App, LogForm, Modal, Pane};
 use crate::protocol::ClientCommand;
 
 #[derive(Parser, Debug)]
@@ -130,6 +130,11 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, args: Ar
     Ok(())
 }
 
+fn is_ctrl_slash(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('/') | KeyCode::Char('_'))
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
@@ -138,6 +143,48 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     if let Some(modal) = app.modal.clone() {
         handle_modal_key(app, modal, key);
+        return;
+    }
+
+    // Inline live search bar handling
+    if app.search_focused {
+        if is_ctrl_slash(&key) {
+            app.search_query.clear();
+            app.search_focused = false;
+            app.clamp_cursors();
+            app.set_toast("Search filter cleared", false);
+            return;
+        }
+        match key.code {
+            KeyCode::Enter | KeyCode::Esc => {
+                app.search_focused = false;
+            }
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.search_focused = false;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.search_query.clear();
+                app.clamp_cursors();
+            }
+            KeyCode::Backspace => {
+                app.search_query.pop();
+                app.clamp_cursors();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.search_query.push(ch);
+                app.clamp_cursors();
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if is_ctrl_slash(&key) {
+        if !app.search_query.is_empty() {
+            app.search_query.clear();
+            app.clamp_cursors();
+            app.set_toast("Search filter cleared", false);
+        }
         return;
     }
 
@@ -245,14 +292,16 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             if app.status.dx_call.is_empty() && !app.status.log_prompt_open {
                 app.set_toast("No active DX call to log", true);
             } else {
-                app.modal = Some(Modal::LogPrompt(crate::protocol::LogPromptPayload {
-                    call: app.status.dx_call.clone(),
-                    grid: app.status.dx_grid.clone(),
-                    mode: app.status.mode.clone(),
-                    freq: app.status.dial_freq + app.status.tx_df as u64,
-                    rpt_sent: app.status.report.clone(),
-                    rpt_rcvd: String::new(),
-                }));
+                app.modal = Some(Modal::LogPrompt(LogForm::from_prompt(
+                    crate::protocol::LogPromptPayload {
+                        call: app.status.dx_call.clone(),
+                        grid: app.status.dx_grid.clone(),
+                        mode: app.status.mode.clone(),
+                        freq: app.status.dial_freq + app.status.tx_df as u64,
+                        rpt_sent: app.status.report.clone(),
+                        rpt_rcvd: String::new(),
+                    },
+                )));
             }
         }
         KeyCode::Char('u') => {
@@ -291,9 +340,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             );
         }
         KeyCode::Char('/') => {
-            app.modal = Some(Modal::Search {
-                input: app.search_query.clone(),
-            });
+            app.active_pane = Pane::BandActivity;
+            app.search_focused = true;
         }
         _ => {}
     }
@@ -396,19 +444,71 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             }
             _ => {}
         },
-        Modal::LogPrompt(p) => match key.code {
-            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                app.send(ClientCommand::LogQso {
-                    action: "accept".to_string(),
-                });
-                app.set_toast(format!("Logging QSO with {}...", p.call), false);
-                app.modal = None;
+        Modal::LogPrompt(mut form) => match key.code {
+            KeyCode::Tab | KeyCode::Down => {
+                form.field = (form.field + 1) % 5;
+                app.modal = Some(Modal::LogPrompt(form));
             }
-            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            KeyCode::BackTab | KeyCode::Up => {
+                form.field = (form.field + 4) % 5;
+                app.modal = Some(Modal::LogPrompt(form));
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                form.active_field_mut().clear();
+                app.modal = Some(Modal::LogPrompt(form));
+            }
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.send(ClientCommand::LogQso {
                     action: "reject".to_string(),
+                    call: None,
+                    grid: None,
+                    rpt_sent: None,
+                    rpt_rcvd: None,
+                    comments: None,
                 });
                 app.modal = None;
+            }
+            KeyCode::Esc => {
+                app.send(ClientCommand::LogQso {
+                    action: "reject".to_string(),
+                    call: None,
+                    grid: None,
+                    rpt_sent: None,
+                    rpt_rcvd: None,
+                    comments: None,
+                });
+                app.modal = None;
+            }
+            KeyCode::Enter => {
+                let call = form.call.trim().to_ascii_uppercase();
+                let grid = form.grid.trim().to_ascii_uppercase();
+                let sent = form.rpt_sent.trim().to_string();
+                let rcvd = form.rpt_rcvd.trim().to_string();
+                let comments = form.comments.trim().to_string();
+                app.send(ClientCommand::LogQso {
+                    action: "accept".to_string(),
+                    call: Some(call.clone()),
+                    grid: Some(grid),
+                    rpt_sent: Some(sent),
+                    rpt_rcvd: Some(rcvd),
+                    comments: Some(comments),
+                });
+                app.set_toast(format!("Logging QSO with {call}..."), false);
+                app.modal = None;
+            }
+            KeyCode::Backspace => {
+                form.active_field_mut().pop();
+                app.modal = Some(Modal::LogPrompt(form));
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let field_idx = form.field;
+                let target = form.active_field_mut();
+                if field_idx == 0 || field_idx == 1 {
+                    target.push(ch.to_ascii_uppercase());
+                } else {
+                    target.push(ch);
+                }
+                app.modal = Some(Modal::LogPrompt(form));
             }
             _ => {}
         },
@@ -447,29 +547,6 @@ fn handle_modal_key(app: &mut App, modal: Modal, key: KeyEvent) {
             KeyCode::Char(ch) => {
                 input.push(ch);
                 app.modal = Some(Modal::AddAdif { input });
-            }
-            _ => {}
-        },
-        Modal::Search { mut input } => match key.code {
-            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => app.modal = None,
-            KeyCode::Esc => app.modal = None,
-            KeyCode::Enter => {
-                app.search_query = input.trim().to_string();
-                app.clamp_cursors();
-                if app.search_query.is_empty() {
-                    app.set_toast("Search filter cleared", false);
-                } else {
-                    app.set_toast(format!("Filter: /{}", app.search_query), false);
-                }
-                app.modal = None;
-            }
-            KeyCode::Backspace => {
-                input.pop();
-                app.modal = Some(Modal::Search { input });
-            }
-            KeyCode::Char(ch) => {
-                input.push(ch);
-                app.modal = Some(Modal::Search { input });
             }
             _ => {}
         },

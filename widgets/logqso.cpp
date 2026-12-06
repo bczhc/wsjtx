@@ -368,6 +368,22 @@ bool LogQSO::initLogQSO(QString const& hisCall, QString const& hisGrid, QString 
     }
 }
 
+void LogQSO::applyOverrides(QString const* call, QString const* grid,
+                            QString const* rptSent, QString const* rptRcvd,
+                            QString const* comments)
+{
+  if (call) ui->call->setText (call->trimmed ().toUpper ());
+  if (grid) ui->grid->setText (grid->trimmed ().toUpper ());
+  if (rptSent) ui->sent->setText (rptSent->trimmed ());
+  if (rptRcvd) ui->rcvd->setText (rptRcvd->trimmed ());
+  if (comments)
+    {
+      ui->comments->setCurrentIndex (0);
+      ui->comments->setItemText (ui->comments->currentIndex (), *comments);
+      m_comments = *comments;
+    }
+}
+
 void LogQSO::accept()
 {
   auto hisCall = ui->call->text ();

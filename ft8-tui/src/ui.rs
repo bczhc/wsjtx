@@ -341,7 +341,17 @@ fn draw_band_activity(f: &mut Frame, app: &mut App, area: Rect) {
         }));
 
     let inner = block.inner(area);
-    app.band_list_area = inner;
+    let show_search_bar = app.search_focused || !app.search_query.is_empty();
+    let (list_inner, search_bar_area) = if show_search_bar && inner.height >= 2 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (split[0], Some(split[1]))
+    } else {
+        (inner, None)
+    };
+    app.band_list_area = list_inner;
 
     // Build display rows with a horizontal separator between each 15-second decode batch
     let mut display_rows: Vec<BandDisplayRow> = Vec::with_capacity(total_items + 32);
@@ -368,7 +378,7 @@ fn draw_band_activity(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let total_rows = display_rows.len();
-    let visible_rows = inner.height as usize;
+    let visible_rows = list_inner.height as usize;
     let offset = compute_scroll_offset(
         total_rows,
         selected_display_row,
@@ -386,7 +396,7 @@ fn draw_band_activity(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let sep_width = inner.width.saturating_sub(14) as usize;
+    let sep_width = list_inner.width.saturating_sub(14) as usize;
     let left_dash = "─".repeat(sep_width.min(6));
     let right_dash = "─".repeat(sep_width.saturating_sub(left_dash.chars().count()).min(40));
 
@@ -402,17 +412,74 @@ fn draw_band_activity(f: &mut Frame, app: &mut App, area: Rect) {
             }
             BandDisplayRow::Item { vis_idx, real_idx } => {
                 let item = &app.band_activity[*real_idx];
-                let is_sel = active && selected_vis == Some(*vis_idx);
+                let is_sel = active && !app.search_focused && selected_vis == Some(*vis_idx);
                 render_activity_item(item, is_sel, true, false)
             }
         })
         .collect();
 
-    let list = List::new(items).block(block);
+    f.render_widget(block, area);
+    let list = List::new(items);
     let mut state = ListState::default()
         .with_selected(selected_display_row)
         .with_offset(offset);
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_stateful_widget(list, list_inner, &mut state);
+
+    if let Some(bar) = search_bar_area {
+        let bar_line = if app.search_focused {
+            Line::from(vec![
+                Span::styled(
+                    " / ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {}_ ", app.search_query),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .bg(Color::Rgb(35, 42, 56))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  [Enter]Done  [Ctrl+/]Clear ",
+                    Style::default()
+                        .fg(Color::Gray)
+                        .bg(Color::Rgb(35, 42, 56)),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    " / ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {} ", app.search_query),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .bg(Color::Rgb(28, 34, 44))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  [/]Edit  [Ctrl+/]Clear ",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .bg(Color::Rgb(28, 34, 44)),
+                ),
+            ])
+        };
+        let bg_style = Style::default().bg(if app.search_focused {
+            Color::Rgb(35, 42, 56)
+        } else {
+            Color::Rgb(28, 34, 44)
+        });
+        f.render_widget(Paragraph::new(bar_line).style(bg_style), bar);
+    }
 }
 
 fn format_age(secs: u64) -> String {
@@ -1030,28 +1097,57 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             });
             f.render_stateful_widget(list, parts[1], &mut st);
         }
-        Modal::LogPrompt(p) => {
-            let area = centered_rect(54, 34, f.area());
+        Modal::LogPrompt(form) => {
+            let area = centered_rect(60, 48, f.area());
             f.render_widget(Clear, area);
-            let freq_mhz = p.freq as f64 / 1_000_000.0;
-            let lines = vec![
-                Line::from(""),
+            let freq_mhz = form.freq as f64 / 1_000_000.0;
+
+            let render_field = |idx: usize, label: &str, value: &str| {
+                let active = form.field == idx;
+                let marker = if active { "► " } else { "  " };
+                let label_style = if active {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                let val_style = if active {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .bg(Color::Rgb(42, 54, 72))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let shown = if active {
+                    format!(" {value}_ ")
+                } else if value.is_empty() {
+                    " (empty) ".to_string()
+                } else {
+                    format!(" {value} ")
+                };
                 Line::from(vec![
-                    Span::raw("  Call: "),
-                    Span::styled(
-                        &p.call,
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("    Grid: "),
-                    Span::styled(&p.grid, Style::default().fg(Color::Cyan)),
-                ]),
-                Line::from(format!("  Mode: {}    Freq: {:.4} MHz", p.mode, freq_mhz)),
-                Line::from(format!("  Sent: {}    Rcvd: {}", p.rpt_sent, p.rpt_rcvd)),
+                    Span::styled(marker, label_style),
+                    Span::styled(format!("{label:<10}"), label_style),
+                    Span::styled(shown, val_style),
+                ])
+            };
+
+            let lines = vec![
+                Line::from(Span::styled(
+                    format!("  Mode: {}    Freq: {:.4} MHz", form.mode, freq_mhz),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::from(""),
+                render_field(0, "Call:", &form.call),
+                render_field(1, "Grid:", &form.grid),
+                render_field(2, "Sent:", &form.rpt_sent),
+                render_field(3, "Rcvd:", &form.rpt_rcvd),
+                render_field(4, "Comments:", &form.comments),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  [Enter / y] Log QSO      [q / n] Cancel",
+                    "  [Tab/↑↓]Field  [Ctrl+U]Clear  [Enter]Log QSO  [Ctrl+Q/Esc]Cancel",
                     Style::default()
                         .fg(Color::LightGreen)
                         .add_modifier(Modifier::BOLD),
@@ -1060,7 +1156,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow))
-                .title(" Log QSO Confirmation ");
+                .title(" Log QSO (Editable) ");
             f.render_widget(Paragraph::new(lines).block(block), area);
         }
         Modal::EditTx { slot, input } => {
@@ -1136,32 +1232,6 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 area,
             );
         }
-        Modal::Search { input } => {
-            let area = centered_rect(52, 22, f.area());
-            f.render_widget(Clear, area);
-            let lines = vec![
-                Line::from(""),
-                Line::from(vec![
-                    Span::raw("  / "),
-                    Span::styled(
-                        format!("{input}_"),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  [Enter] Apply (empty clears)    [Ctrl+Q / Esc] Cancel",
-                    Style::default().fg(Color::DarkGray),
-                )),
-            ];
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(" Filter Band Activity (callsign / country / text) ");
-            f.render_widget(Paragraph::new(lines).block(block), area);
-        }
         Modal::Help => {
             let area = centered_rect(76, 86, f.area());
             f.render_widget(Clear, area);
@@ -1193,7 +1263,8 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 Line::from("  x                     Clear ONLY the currently focused pane"),
                 Line::from("  X                     Clear ALL panes (Band + New CQ + My Activity)"),
                 Line::from("  A                     Add extra ADIF log file (updates B4 & New CQ)"),
-                Line::from("  Q / B / /             CQ-Only  |  Hide B4 (same band+mode)  |  Search"),
+                Line::from("  Q / B                 CQ-Only  |  Hide B4 (same band+mode)"),
+                Line::from("  /  /  Ctrl+/          Inline live filter (Enter=exit)  |  Clear filter"),
                 Line::from("  q                     Close popup (or Quit TUI when no popup is open)"),
             ];
             let block = Block::default()

@@ -31,6 +31,9 @@ public:
                   QString const& rptSent, QString const& rptRcvd, QDateTime const& dateTimeOn,
                   QDateTime const& dateTimeOff, Radio::Frequency dialFreq, 
                   bool noSuffix, QString xSent, QString xRcvd, bool suppressPopup = false);
+  void applyOverrides(QString const* call, QString const* grid,
+                      QString const* rptSent, QString const* rptRcvd,
+                      QString const* comments);
 
 public slots:
   void accept();
