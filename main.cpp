@@ -169,6 +169,16 @@ int main(int argc, char *argv[])
                                       , "Writable files in test location.  Use with caution, for testing only.");
       parser.addOption (test_option);
 
+      QCommandLineOption tx_serial_option (QStringList {} << "tx-serial"
+                                           , "Serial device (e.g. /dev/ttyACM0) for external TX/RX switch ('1'->'ACK 1', '0'->'ACK 0')."
+                                           , "device");
+      parser.addOption (tx_serial_option);
+
+      QCommandLineOption tx_serial_baud_option (QStringList {} << "tx-serial-baud"
+                                                , "Baud rate for --tx-serial (default 115200)."
+                                                , "baud", "115200");
+      parser.addOption (tx_serial_baud_option);
+
       if (!parser.parse (a.arguments ()))
         {
           MessageBox::critical_message (nullptr, "Command line error", parser.errorText ());
@@ -189,6 +199,15 @@ int main(int argc, char *argv[])
         }
 
       QStandardPaths::setTestModeEnabled (parser.isSet (test_option));
+
+      if (parser.isSet (tx_serial_option))
+        {
+          qputenv ("WSJTX_TX_SERIAL", parser.value (tx_serial_option).toLocal8Bit ());
+        }
+      if (parser.isSet (tx_serial_baud_option))
+        {
+          qputenv ("WSJTX_TX_SERIAL_BAUD", parser.value (tx_serial_baud_option).toLocal8Bit ());
+        }
 
       // support for multiple instances running from a single installation
       bool multiple {false};

@@ -42,6 +42,7 @@
 #include "DisplayManual.hpp"
 #include "Network/PSKReporter.hpp"
 #include "Network/Cloudlog.hpp"
+#include "Network/SerialTxSwitch.hpp"
 #include "logbook/logbook.h"
 #include "astro.h"
 #include "widgets/QSYMessageCreator.h"
@@ -974,6 +975,8 @@ private:
   QTimer m_heartbeat;
   MessageClient * m_messageClient;
   ControlServer * m_controlServer;
+  SerialTxSwitch m_serialTxSwitch;
+  QString m_serialTxError;
   bool m_pendingRemoteLog {false};
   QString m_customTx6;
   PSKReporter m_psk_Reporter;
@@ -1055,6 +1058,7 @@ private:
   void sendControlSnapshot (QLocalSocket * client);
   void handleControlCommand (QJsonObject const& cmd, QLocalSocket * client);
   void emitControlTx (QString const& message, int df);
+  void reportSerialTxError (QString const& err);
   void update_watchdog_label ();
   void invalidate_frequencies_filter ();
   void on_the_minute ();

@@ -258,6 +258,7 @@ set (wsjt_qt_CXXSRCS
   Network/NetworkMessage.cpp
   Network/MessageClient.cpp
   Network/ControlServer.cpp
+  Network/SerialTxSwitch.cpp
   widgets/LettersSpinBox.cpp
   widgets/HintedSpinBox.cpp
   widgets/RestrictedSpinBox.cpp

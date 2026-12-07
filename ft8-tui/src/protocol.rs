@@ -76,6 +76,10 @@ pub struct StatusPayload {
     pub log_prompt_open: bool,
     #[serde(default)]
     pub tx_power: String,
+    #[serde(default)]
+    pub tx_serial_device: String,
+    #[serde(default)]
+    pub tx_serial_error: String,
 }
 
 fn default_tr_period() -> u32 {
@@ -164,6 +168,10 @@ pub struct QsoLoggedPayload {
     pub rpt_rcvd: String,
     #[serde(default)]
     pub tx_power: String,
+    #[serde(default)]
+    pub tx_serial_device: String,
+    #[serde(default)]
+    pub tx_serial_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +252,10 @@ pub enum ClientCommand {
     SetDecodeRange {
         low: i32,
         high: i32,
+    },
+    SetTxSerial {
+        device: String,
+        baud: u32,
     },
     LogQso {
         action: String,

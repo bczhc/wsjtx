@@ -477,6 +477,8 @@ pub struct App {
     pub cli_log_path: Option<PathBuf>,
     pub cli_extra_logs: Vec<PathBuf>,
     pub cli_cty_path: Option<PathBuf>,
+    pub cli_tx_serial: Option<String>,
+    pub cli_tx_serial_baud: u32,
 
     pub band_activity: Vec<ActivityItem>,
     pub new_cq: Vec<ActivityItem>,
@@ -533,6 +535,8 @@ impl App {
         cli_log_path: Option<PathBuf>,
         cli_extra_logs: Vec<PathBuf>,
         cli_cty_path: Option<PathBuf>,
+        cli_tx_serial: Option<String>,
+        cli_tx_serial_baud: u32,
     ) -> Self {
         let mut app = Self {
             connected: false,
@@ -546,6 +550,8 @@ impl App {
             cli_log_path,
             cli_extra_logs,
             cli_cty_path,
+            cli_tx_serial,
+            cli_tx_serial_baud,
             band_activity: Vec::new(),
             new_cq: Vec::new(),
             my_activity: Vec::new(),
@@ -720,6 +726,12 @@ impl App {
                 self.cq_follow = true;
                 self.my_follow = true;
                 self.try_load_logbook_and_cty(Some(&h.log_path), Some(&h.data_dir));
+                if let Some(ref dev) = self.cli_tx_serial {
+                    self.send(ClientCommand::SetTxSerial {
+                        device: dev.clone(),
+                        baud: self.cli_tx_serial_baud,
+                    });
+                }
             }
             ServerEvent::Status(st) => {
                 let meta_changed = (st.band != self.status.band && !st.band.is_empty())
@@ -1720,7 +1732,7 @@ mod tests {
     #[test]
     fn test_new_cq_sorted_by_age_asc_and_0s_first() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut app = App::new(tx, None, vec![], None);
+        let mut app = App::new(tx, None, vec![], None, None, 115200);
         app.status.my_call = "BG0XXX".to_string();
         app.status.my_grid = "OM91".to_string();
         app.status.band = "20m".to_string();
@@ -1787,7 +1799,7 @@ mod tests {
     #[test]
     fn test_my_activity_routing() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut app = App::new(tx, None, vec![], None);
+        let mut app = App::new(tx, None, vec![], None, None, 115200);
         app.status.my_call = "BG0XXX".to_string();
         app.status.dx_call = "JA1ABC".to_string();
         app.status.rx_df = 1500;
@@ -1827,7 +1839,7 @@ mod tests {
     #[test]
     fn test_lookup_session_grid_from_band_activity() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut app = App::new(tx, None, vec![], None);
+        let mut app = App::new(tx, None, vec![], None, None, 115200);
         app.status.band = "20m".to_string();
         app.status.mode = "FT8".to_string();
 

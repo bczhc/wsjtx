@@ -13,38 +13,47 @@ use crate::logbook::{azimuth_arrow, parse_frequency_input};
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.clamp_cursors();
 
+    let show_serial_err = !app.status.tx_serial_error.is_empty();
     let show_search_bar = app.search_focused || !app.search_query.is_empty();
-    let root = if show_search_bar {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(4), // Top status bar
-                Constraint::Length(1), // Global inline live search bar (filters all 3 panes)
-                Constraint::Min(10),   // Main 3-pane workspace
-                Constraint::Length(5), // Tx1-Tx6 + keybind/toast bar
-            ])
-            .split(f.area())
-    } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(4), // Top status bar
-                Constraint::Min(10),   // Main 3-pane workspace
-                Constraint::Length(5), // Tx1-Tx6 + keybind/toast bar
-            ])
-            .split(f.area())
-    };
 
-    if show_search_bar {
-        draw_header(f, app, root[0]);
-        draw_global_search_bar(f, app, root[1]);
-        draw_panes(f, app, root[2]);
-        draw_footer(f, app, root[3]);
-    } else {
-        draw_header(f, app, root[0]);
-        draw_panes(f, app, root[1]);
-        draw_footer(f, app, root[2]);
+    let mut constraints = vec![Constraint::Length(4)];
+    if show_serial_err {
+        constraints.push(Constraint::Length(1));
     }
+    if show_search_bar {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Min(10));
+    constraints.push(Constraint::Length(5));
+
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(f.area());
+
+    let mut idx = 0usize;
+    draw_header(f, app, root[idx]);
+    idx += 1;
+    if show_serial_err {
+        let err_line = Line::from(Span::styled(
+            format!(" ✖ SERIAL TX ERROR: {} ", app.status.tx_serial_error),
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ));
+        f.render_widget(
+            Paragraph::new(err_line).style(Style::default().bg(Color::Red)),
+            root[idx],
+        );
+        idx += 1;
+    }
+    if show_search_bar {
+        draw_global_search_bar(f, app, root[idx]);
+        idx += 1;
+    }
+    draw_panes(f, app, root[idx]);
+    draw_footer(f, app, root[idx + 1]);
 
     if let Some(mut modal) = app.modal.take() {
         draw_modal(f, app, &mut modal);
@@ -328,6 +337,31 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !app.status.tx_serial_device.is_empty() {
+            let ok = app.status.tx_serial_error.is_empty();
+            line2.push(Span::raw(" "));
+            line2.push(Span::styled(
+                format!(
+                    " SER:{} ",
+                    app.status
+                        .tx_serial_device
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&app.status.tx_serial_device)
+                ),
+                if ok {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Red)
+                        .add_modifier(Modifier::BOLD)
+                },
             ));
         }
     }

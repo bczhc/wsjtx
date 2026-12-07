@@ -734,6 +734,20 @@ MainWindow::MainWindow(QDir const& temp_directory, bool multiple,
   connect (ui->txrb6, &QRadioButton::toggled, [this] (bool c) { if (c) statusUpdate (); });
   m_controlServer->start ();
 
+  // Optional external serial TX/RX switch (--tx-serial / WSJTX_TX_SERIAL)
+  auto const tx_serial_dev = qEnvironmentVariable ("WSJTX_TX_SERIAL").trimmed ();
+  if (!tx_serial_dev.isEmpty ())
+    {
+      bool ok_baud = false;
+      int baud = qEnvironmentVariable ("WSJTX_TX_SERIAL_BAUD").toInt (&ok_baud);
+      if (!ok_baud || baud <= 0) baud = 115200;
+      QString err;
+      if (!m_serialTxSwitch.configure (tx_serial_dev, baud, &err))
+        {
+          reportSerialTxError (err);
+        }
+    }
+
   // Hook up WSPR band hopping
   connect (ui->band_hopping_schedule_push_button, &QPushButton::clicked
            , &m_WSPR_band_hopping, &WSPRBandHopping::show_dialog);
@@ -7840,6 +7854,19 @@ void MainWindow::guiUpdate()
     if(msgLength==0 and !m_tune) on_stopTxButton_clicked();
 
     if(g_iptt==0 and ((m_bTxTime and (fTR < 0.75) and (msgLength>0)) or m_tune)) {
+      bool serial_ok = true;
+      if (m_serialTxSwitch.isEnabled ()) {
+        QString serial_err;
+        if (!m_serialTxSwitch.setTx (true, &serial_err)) {
+          serial_ok = false;
+          on_stopTxButton_clicked ();
+          reportSerialTxError (serial_err);
+        } else if (!m_serialTxError.isEmpty ()) {
+          m_serialTxError.clear ();
+          statusUpdate ();
+        }
+      }
+      if (serial_ok) {
       //### Allow late starts
       icw[0]=m_ncw;
       g_iptt = 1;
@@ -7891,6 +7918,7 @@ void MainWindow::guiUpdate()
       setXIT (ui->TxFreqSpinBox->value ());
       m_config.transceiver_ptt (true); //Assert the PTT
       m_tx_when_ready = true;
+      }
     }
 //    if(!m_bTxTime and !m_tune and m_mode!="FT4") m_btxok=false;       //Time to stop transmitting
     if(!m_bTxTime and !m_tune) m_btxok=false;       //Time to stop transmitting
@@ -8633,6 +8661,15 @@ void MainWindow::stopTx2()
       statusUpdate ();
   } else {
     m_config.transceiver_ptt (false); //Lower PTT
+  }
+  if (m_serialTxSwitch.isEnabled () && m_serialTxSwitch.isTxActive ()) {
+    QString serial_err;
+    if (!m_serialTxSwitch.setTx (false, &serial_err)) {
+      reportSerialTxError (serial_err);
+    } else if (!m_serialTxError.isEmpty ()) {
+      m_serialTxError.clear ();
+      statusUpdate ();
+    }
   }
   if (m_mode == "JT9" && m_bFast9
       && ui->cbAutoSeq->isVisible () && ui->cbAutoSeq->isEnabled () && ui->cbAutoSeq->isChecked ()
@@ -17635,6 +17672,8 @@ QJsonObject MainWindow::buildControlStatus () const
   obj.insert (QStringLiteral ("decode_freq_high"), decodeFreqHigh ());
   obj.insert (QStringLiteral ("log_prompt_open"), m_pendingRemoteLog || (m_logDlg ? m_logDlg->isVisible () : false));
   obj.insert (QStringLiteral ("tx_power"), m_logDlg ? m_logDlg->txPower () : QString {});
+  obj.insert (QStringLiteral ("tx_serial_device"), m_serialTxSwitch.device ());
+  obj.insert (QStringLiteral ("tx_serial_error"), m_serialTxError);
 
   QJsonArray tx_msgs;
   if (ui)
@@ -17656,6 +17695,28 @@ void MainWindow::sendControlSnapshot (QLocalSocket * client)
   m_controlServer->sendToClient (client, buildControlHello ());
   m_controlServer->sendToClient (client, buildControlStatus ());
   m_controlServer->replayHistory (client);
+}
+
+void MainWindow::reportSerialTxError (QString const& err)
+{
+  m_serialTxError = err;
+  qWarning () << "SerialTxSwitch ERROR:" << err;
+  showStatusMessage (err);
+  if (m_controlServer)
+    {
+      QJsonObject obj;
+      obj.insert (QStringLiteral ("type"), QStringLiteral ("error"));
+      obj.insert (QStringLiteral ("cmd"), QStringLiteral ("serial_tx"));
+      obj.insert (QStringLiteral ("message"), err);
+      m_controlServer->broadcast (obj);
+      statusUpdate ();
+    }
+  if (!m_controlServer || !m_controlServer->hasClients ())
+    {
+      QTimer::singleShot (0, this, [this, err] () {
+        MessageBox::critical_message (this, tr ("Serial TX Switch Error"), err);
+      });
+    }
 }
 
 void MainWindow::emitControlTx (QString const& message, int df)
@@ -18047,6 +18108,23 @@ void MainWindow::handleControlCommand (QJsonObject const& cmd, QLocalSocket * cl
         {
           ui->tuneButton->click ();
         }
+      statusUpdate ();
+      replyAck (true);
+      return;
+    }
+
+  if (action == QStringLiteral ("set_tx_serial"))
+    {
+      auto const dev = cmd.value (QStringLiteral ("device")).toString ().trimmed ();
+      int const baud = cmd.value (QStringLiteral ("baud")).toInt (115200);
+      QString err;
+      if (!m_serialTxSwitch.configure (dev, baud, &err))
+        {
+          reportSerialTxError (err);
+          replyAck (false, err);
+          return;
+        }
+      m_serialTxError.clear ();
       statusUpdate ();
       replyAck (true);
       return;

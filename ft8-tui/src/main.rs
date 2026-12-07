@@ -45,6 +45,14 @@ struct Args {
     /// Optional explicit path to cty.dat
     #[arg(long)]
     cty_path: Option<PathBuf>,
+
+    /// Optional serial device (e.g. /dev/ttyACM0) for external TX/RX switch ('1'->'ACK 1', '0'->'ACK 0')
+    #[arg(long = "tx-serial", env = "WSJTX_TX_SERIAL")]
+    tx_serial: Option<String>,
+
+    /// Baud rate for --tx-serial
+    #[arg(long = "tx-serial-baud", env = "WSJTX_TX_SERIAL_BAUD", default_value_t = 115200)]
+    tx_serial_baud: u32,
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
@@ -83,7 +91,14 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, args: Ar
 
     client::spawn_client(args.socket, event_tx, cmd_rx);
 
-    let mut app = App::new(cmd_tx, args.log_path, args.extra_logs, args.cty_path);
+    let mut app = App::new(
+        cmd_tx,
+        args.log_path,
+        args.extra_logs,
+        args.cty_path,
+        args.tx_serial,
+        args.tx_serial_baud,
+    );
     let mut term_events = EventStream::new();
     let mut tick_interval = tokio::time::interval(Duration::from_millis(120));
 
